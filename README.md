@@ -1,0 +1,179 @@
+# Code Police Department
+
+Hacking ético para proyectos hechos con agentes de IA. Code Police le enseña a tu agente (Claude Code, Codex u otro) a revisar la seguridad de tu proyecto:
+- encuentra vulnerabilidades y malas prácticas;
+- las confirma con ataques controlados;
+- te entrega un reporte con un plan de correcciones;
+- corrige solo lo que tú apruebes y luego vuelve a probar.
+
+**Todo pasa en tu propio computador.** Code Police nunca ataca sistemas reales ni de terceros.
+
+> **Estado:** primera versión, en desarrollo. Está probada sobre todo en macOS y con apps Python (Flask). Es una ayuda para encontrar problemas a tiempo: no reemplaza una auditoría ni una prueba de penetración profesional.
+
+## Para qué sirve
+
+Las apps hechas con agentes de IA se construyen rápido, pero casi nunca pasan por una revisión de seguridad. Code Police le da al agente un procedimiento ordenado y seguro para hacer esa revisión. Le dice:
+- qué revisar: el OWASP Top 10 2025, los controles del Anexo A de ISO 27001 y buenas prácticas de código limpio;
+- con qué herramientas;
+- cómo confirmar cada hallazgo sin poner en riesgo tus datos;
+- cómo reportarlo con una gravedad consistente.
+
+Revisa, entre otras cosas:
+
+- **Código:** inyección SQL y de comandos, XSS, control de acceso roto (IDOR, rutas de administración), sesiones y CSRF, subida de archivos, SSRF, criptografía débil.
+- **Secretos:** contraseñas y llaves en el código y en el historial de git.
+- **Dependencias:** librerías con vulnerabilidades conocidas.
+- **Configuración:** modo debug, cabeceras, Docker, CI, archivos sensibles versionados.
+
+## Hacking ético: qué hace y qué nunca hace
+
+Úsalo solo en proyectos tuyos o en proyectos que tengas permiso de revisar (por ejemplo, uno de tu trabajo con autorización). Las reglas no dependen de que el agente se porte bien: están en el código.
+
+- **Solo este computador.** Las pruebas van únicamente a la app que Code Police arrancó, en `127.0.0.1` y en su propio puerto. Cualquier dominio, IP externa o redirección hacia fuera se rechaza.
+- **Copia aislada.** La app se prueba desde una copia del proyecto guardada fuera de él. La copia no lleva tu `.env`, tus llaves, tus bases de datos ni los archivos subidos por usuarios. Tu proyecto real no se toca.
+- **Bloqueo de red.** En macOS, la app, sus comandos de preparación y los escáneres corren dentro de un bloqueo de red del sistema: no pueden conectarse fuera de tu computador. En Linux, el bloqueo cubre solo el código Python de la app.
+- **Secretos ocultos.** El agente lee tu proyecto con comandos que ocultan contraseñas, tokens y llaves, así que esos valores no terminan en la conversación ni en el reporte.
+- **Nada sin tu permiso.** No cambia tu código hasta que veas el reporte y apruebes cada corrección. También te pregunta antes de usar internet, de probar por módulos o de hacer cualquier otra cosa delicada.
+
+**Qué sale de tu computador:** nada de tu proyecto. El único paso que usa internet es `code-police update`: descarga las reglas de Semgrep y las bases públicas de vulnerabilidades de OSV, y solo corre si tú lo apruebas. Después de eso, los escaneos funcionan sin red.
+
+## Requisitos
+
+- **Python 3.10 o superior** y [pipx](https://pipx.pypa.io/) o [uv](https://docs.astral.sh/uv/) para instalarlo.
+- **Un agente de IA** compatible (ver [Agentes de IA](#agentes-de-ia)).
+- **Escáneres** (recomendados; Code Police usa los que encuentre):
+
+  | Herramienta | Para qué | macOS |
+  |---|---|---|
+  | Semgrep | patrones peligrosos en el código | `brew install semgrep` |
+  | Gitleaks | secretos en el código y en el historial de git | `brew install gitleaks` |
+  | OSV-Scanner | dependencias vulnerables | `brew install osv-scanner` |
+  | Trivy | configuración insegura (Docker, infraestructura) | `brew install trivy` |
+  | graphify (opcional) | mapa del código, útil en proyectos grandes | `uv tool install graphifyy` |
+
+  `code-police doctor` te dice cuáles faltan y cómo instalarlos en tu sistema.
+
+| Sistema | Qué funciona |
+|---|---|
+| macOS | todo, con el bloqueo de red completo |
+| Linux | todo; el bloqueo de red cubre solo el código Python de la app |
+| Windows | solo el modo rápido, y sin probar todavía: los modos completo y tests ejecutan código en la copia aislada, y eso necesita macOS o Linux |
+
+## Instalación
+
+```bash
+git clone https://github.com/julianrivera35/Code-Police-Department.git
+cd Code-Police-Department
+pipx install .          # o: uv tool install .
+code-police install     # agrega la skill a los agentes que tengas instalados
+code-police doctor      # revisa qué escáneres faltan
+code-police update      # una sola vez: datos de los escáneres (el único paso con internet)
+```
+
+Para actualizar Code Police más adelante: `git pull`, luego `pipx install --force .` y `code-police install`.
+
+## Agentes de IA
+
+| Agente | Instalar | Cómo se usa | Dónde queda la skill |
+|---|---|---|---|
+| Claude Code | `code-police install --platform claude` | `/code-police` | `~/.claude/skills/code-police` |
+| Codex | `code-police install --platform codex` | `$code-police` | `~/.codex/skills/code-police` |
+| Otros agentes con el formato `.agents/skills` | `code-police install --platform agents` | `/code-police` | `~/.agents/skills/code-police` |
+
+Opciones:
+
+```bash
+code-police install                   # los agentes que detecte en tu computador
+code-police install --all             # todos los soportados
+code-police install --platform codex  # uno en particular (se puede repetir)
+code-police install --project         # solo dentro del proyecto actual (p. ej. .claude/skills/)
+code-police uninstall                 # quitarla (acepta las mismas opciones)
+```
+
+Si usas `CLAUDE_CONFIG_DIR` o `CODEX_HOME`, la skill se instala en esas carpetas.
+
+## Uso
+
+Abre tu agente dentro del proyecto que quieres revisar y escribe:
+
+| Comando | Modo | Qué hace |
+|---|---|---|
+| `/code-police` | rápido | Revisa el código sin ejecutar la app y entrega el reporte con el plan de correcciones. |
+| `/code-police completo` | completo | Además confirma los hallazgos con ataques controlados: pruebas con el cliente de pruebas del framework (nivel 1) o la app corriendo en la copia aislada, solo en `127.0.0.1` (nivel 2). |
+| `/code-police tests` | tests | Escribe pruebas de funcionalidad y de seguridad para tu proyecto. |
+
+En Codex, cambia `/` por `$`. Puedes añadir contexto en palabras: `/code-police revisa sobre todo los pagos`.
+
+El agente se detiene a preguntarte:
+- antes de descargar los datos de los escáneres;
+- qué módulos revisar primero, si el proyecto es grande;
+- si apruebas el plan de ataques (en el modo completo);
+- antes de aplicar cada corrección.
+
+Todo lo que genera queda en `code-police-out/`, una carpeta que nunca se sube a git: el reporte (`REPORTE.md`), los hallazgos (`findings.json`) y la evidencia de los ataques.
+
+Cada hallazgo lleva uno de estos estados:
+- *confirmado por exploit*;
+- *confirmado en el código*;
+- *confirmado en el historial de git*;
+- *posible*;
+- *riesgo aceptado*;
+- *corregido, pendiente de rotar el secreto*.
+
+La gravedad sale de una tabla fija, así que el mismo problema tiene la misma gravedad en cada revisión.
+
+## Costo y proyectos grandes
+
+Medido en una app de prueba de unas 7.700 líneas de código:
+
+| Modo | Tokens | Tiempo |
+|---|---|---|
+| rápido | ~165 K | ~6 min |
+| completo | ~450–490 K | ~30 min |
+
+El modo rápido cabe en una suscripción normal. En proyectos de más de unas 10.000 líneas, conviene revisar por módulos en varias sesiones. Para eso está `code-police plan`, que:
+- divide el proyecto en módulos;
+- los ordena por riesgo, con la autenticación primero;
+- estima los tokens de cada uno;
+- los agrupa en sesiones que caben en el presupuesto.
+
+El agente te propone ese plan antes de empezar.
+
+## Comandos de apoyo
+
+Normalmente los usa el agente, pero también puedes usarlos tú:
+
+```bash
+code-police brief          # todo el material inicial en una llamada (escaneo, rutas, búsquedas)
+code-police scan           # corre los escáneres sin red y junta los hallazgos (--compare-last)
+code-police plan           # módulos, orden y costo estimado de la revisión
+code-police surface        # rutas de la app, sus protecciones y qué tocan
+code-police stack          # lenguajes, frameworks, pruebas y cómo verificar el proyecto
+code-police grep TEXTO     # busca en el proyecto con los secretos ocultos
+code-police show ARCHIVO:10-40   # muestra archivos (o versiones de git con --rev) con los secretos ocultos
+code-police mask .env      # muestra un .env con los valores ocultos
+code-police sandbox        # crea la copia aislada (--keep para conservar datos de prueba)
+code-police serve -- python app.py   # arranca la app en la copia, solo en 127.0.0.1
+code-police http POST /ruta --as alice --csrf-from /form --data a=1   # petición vigilada, con evidencia
+code-police db snapshot|diff|restore|query app.db   # bases SQLite de prueba en la copia
+code-police stop           # detiene la app y borra las cookies de prueba
+code-police paths          # dónde quedan la copia aislada y los datos de la prueba
+```
+
+## Límites conocidos
+
+- **Docker y navegador:** el nivel 3 (Docker) y las pruebas en el navegador todavía no existen. Los hallazgos que los necesitan quedan como *posibles*.
+- **Bloqueo de red:** el bloqueo completo solo existe en macOS.
+- **Bases de datos:** las de prueba que Code Police maneja son SQLite. Con PostgreSQL o MySQL, la lógica de la app se prueba en proceso.
+- **Frameworks:** el soporte más completo es para backends en Python (Flask, Django, FastAPI…) y Node (Express, Fastify…).
+
+## Desarrollo
+
+```bash
+python3 -m venv .venv
+.venv/bin/pip install -e ".[dev]"
+.venv/bin/python -m pytest       # pruebas
+.venv/bin/ruff check src tests   # estilo
+```
+
+Code Police no tiene dependencias en tiempo de ejecución: solo usa la biblioteca estándar de Python.

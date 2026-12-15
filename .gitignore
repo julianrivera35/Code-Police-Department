@@ -1,0 +1,14 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+build/
+dist/
+.pytest_cache/
+
+# Salida de Code Police al revisar un proyecto
+code-police-out/
+
+# Sistema
+.DS_Store

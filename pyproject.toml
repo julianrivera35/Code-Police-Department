@@ -1,0 +1,49 @@
+[build-system]
+requires = ["hatchling>=1.24"]
+build-backend = "hatchling.build"
+
+[project]
+name = "code-police"
+dynamic = ["version"]
+description = "Ethical-hacking skill for AI coding agents: finds, confirms and fixes vulnerabilities in your project, always locally."
+readme = "README.md"
+requires-python = ">=3.10"
+# Sin dependencias en tiempo de ejecución a propósito: instalación liviana.
+dependencies = []
+keywords = ["security", "pentesting", "owasp", "claude-code", "codex", "agent-skills", "vibe-coding"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Topic :: Security",
+    "Topic :: Software Development :: Testing",
+]
+
+[project.scripts]
+code-police = "code_police.cli:main"
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "ruff>=0.17"]
+
+[tool.hatch.version]
+path = "src/code_police/__init__.py"  # the only place the version is written
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/code_police"]
+
+# Explicit list: nothing else from the working folder may end up in a published package.
+[tool.hatch.build.targets.sdist]
+only-include = ["src", "tests", "README.md", "pyproject.toml"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+
+# Lint: `ruff check src tests`. Style only (no formatter): lines up to 120 characters, sorted imports, blank lines.
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "E301", "E302", "E303", "E304", "E305", "E306"]
+# The blank-line rules (E30x) are still in preview: only those, named one by one, are switched on.
+preview = true
+explicit-preview-rules = true

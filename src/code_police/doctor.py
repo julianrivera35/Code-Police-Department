@@ -1,0 +1,146 @@
+"""Check which external tools are available on this machine.
+
+Code Police orchestrates free, open-source scanners. None is strictly required:
+when one is missing, the matching phase falls back to the agent's own review,
+with less depth. `code-police doctor --json` gives the skill a compact summary.
+"""
+
+from __future__ import annotations
+
+import re
+import subprocess
+import sys
+from dataclasses import asdict, dataclass
+from pathlib import Path
+
+from code_police.paths import find_tool
+
+
+@dataclass(frozen=True)
+class Tool:
+    name: str
+    command: str
+    purpose: str
+    modes: tuple[str, ...]
+    install_macos: str
+    install_other: str
+    version_args: tuple[str, ...] = ("--version",)
+
+
+TOOLS: tuple[Tool, ...] = (
+    Tool(
+        name="ripgrep",
+        command="rg",
+        purpose="Opcional: hace más fiable `code-police graph callers` (graphify lo usa para comprobar llamadas)",
+        modes=("rapido", "completo"),
+        install_macos="brew install ripgrep",
+        install_other="instálalo con el gestor de paquetes (paquete ripgrep)",
+    ),
+    Tool(
+        name="graphify",
+        command="graphify",
+        purpose="Mapa del código para proyectos grandes (entradas, datos, impacto de cambios)",
+        modes=("rapido", "completo", "tests"),
+        install_macos="uv tool install graphifyy  (o: pipx install graphifyy)",
+        install_other="uv tool install graphifyy  (o: pipx install graphifyy)",
+    ),
+    Tool(
+        name="Semgrep",
+        command="semgrep",
+        purpose="Patrones peligrosos en el código (inyecciones, XSS, criptografía débil...)",
+        modes=("rapido", "completo"),
+        install_macos="brew install semgrep",
+        install_other="pipx install semgrep",
+    ),
+    Tool(
+        name="Gitleaks",
+        command="gitleaks",
+        purpose="Contraseñas y claves en el código y en el historial de git",
+        modes=("rapido", "completo"),
+        install_macos="brew install gitleaks",
+        install_other="https://github.com/gitleaks/gitleaks#installing",
+        version_args=("version",),
+    ),
+    Tool(
+        name="OSV-Scanner",
+        command="osv-scanner",
+        purpose="Librerías con vulnerabilidades conocidas",
+        modes=("rapido", "completo"),
+        install_macos="brew install osv-scanner",
+        install_other="https://google.github.io/osv-scanner/installation/",
+    ),
+    Tool(
+        name="Trivy",
+        command="trivy",
+        purpose="Docker, infraestructura y configuración insegura",
+        modes=("rapido", "completo"),
+        install_macos="brew install trivy",
+        install_other="https://trivy.dev/latest/getting-started/installation/",
+    ),
+    Tool(
+        name="Docker",
+        command="docker",
+        purpose="Entorno aislado para el nivel 3 (todavía no se usa: no hace falta instalarlo)",
+        modes=("completo",),
+        install_macos="Docker Desktop: https://www.docker.com/products/docker-desktop/",
+        install_other="https://docs.docker.com/engine/install/",
+    ),
+    Tool(
+        name="Nuclei",
+        command="nuclei",
+        purpose="Pruebas ya escritas contra la app corriendo (todavía no se usa: no hace falta instalarlo)",
+        modes=("completo",),
+        install_macos="brew install nuclei",
+        install_other="https://docs.projectdiscovery.io/tools/nuclei/install",
+        version_args=("-version",),
+    ),
+)
+
+_VERSION_RE = re.compile(r"\d+\.\d+(?:\.\d+)?")
+
+
+@dataclass
+class ToolStatus:
+    name: str
+    command: str
+    found: bool
+    version: str | None
+    path: str | None
+    purpose: str
+    modes: tuple[str, ...]
+    install: str
+
+
+def tool_version(path: str, args: tuple[str, ...]) -> str | None:
+    try:
+        proc = subprocess.run(
+            [path, *args], capture_output=True, text=True, timeout=10, check=False
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    match = _VERSION_RE.search(proc.stdout + proc.stderr)
+    return match.group(0) if match else None
+
+
+def check_tools(tools: tuple[Tool, ...] = TOOLS) -> list[ToolStatus]:
+    statuses = []
+    for tool in tools:
+        path = find_tool(tool.command, Path.cwd())
+        install = tool.install_macos if sys.platform == "darwin" else tool.install_other
+        statuses.append(
+            ToolStatus(
+                name=tool.name,
+                command=tool.command,
+                found=path is not None,
+                version=tool_version(path, tool.version_args) if path else None,
+                path=path,
+                purpose=tool.purpose,
+                modes=tool.modes,
+                install=install,
+            )
+        )
+    return statuses
+
+
+def as_json_dict(statuses: list[ToolStatus]) -> dict:
+    return {"tools": [asdict(s) for s in statuses]}
