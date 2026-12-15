@@ -39,7 +39,14 @@ JS_TEST = {"jest": "jest", "vitest": "vitest", "mocha": "mocha", "@playwright/te
 SERVICES = {"psycopg2": "postgresql", "psycopg2-binary": "postgresql", "psycopg": "postgresql",
             "asyncpg": "postgresql", "pg": "postgresql", "mysqlclient": "mysql", "pymysql": "mysql",
             "mysql2": "mysql", "redis": "redis", "ioredis": "redis", "pymongo": "mongodb", "mongoose": "mongodb",
-            "mongodb": "mongodb", "celery": "queue", "bullmq": "queue", "kafka-python": "queue"}
+            "mongodb": "mongodb", "celery": "queue", "bullmq": "queue", "kafka-python": "queue",
+            "supabase": "supabase", "@supabase/supabase-js": "supabase", "@supabase/ssr": "supabase"}
+# Supabase is reviewed by `code-police supabase`, not by the Docker level of the other services.
+SUPABASE = "supabase"
+_SUPABASE_JS = {"@supabase/supabase-js", "@supabase/ssr", "@supabase/auth-helpers-nextjs",
+                "@supabase/auth-helpers-react", "supabase"}
+_SUPABASE_FILE = re.compile(r"(?:^|/)supabase/(?:config\.(?:toml|jsonc|json)|migrations/[^/]+\.sql)$")
+_EDGE_FUNCTION = re.compile(r"(?:^|/)supabase/functions/([^/_.][^/]*)/index\.(?:ts|js|tsx|mjs)$")
 
 # Frameworks with an in-process test client (level 1).
 TEST_CLIENT = {"flask": "app.test_client()", "django": "django.test.Client", "fastapi": "fastapi.testclient.TestClient",
@@ -144,6 +151,15 @@ def _js_package(root: Path) -> tuple[set[str], str | None]:
     return deps, script
 
 
+def _supabase_marker(root: Path, path: Path, rel: str) -> bool:
+    """A Supabase project: its CLI folder (config, migrations) or the client library in a nested package.json."""
+    if _SUPABASE_FILE.search(rel):
+        return True
+    if path.name == "package.json" and path.parent != root:
+        return bool(_SUPABASE_JS & _js_package(path.parent)[0])
+    return False
+
+
 def detect_frameworks(root: Path) -> set[str]:
     """Frameworks named in the project's manifests, at the root and one folder down (backend/, server/, api/…).
 
@@ -168,9 +184,15 @@ def detect(root: Path) -> Stack:
     st = Stack()
     langs: Counter[str] = Counter()
     entry: list[str] = []
+    supabase = False
+    edge_functions: set[str] = set()
 
     for path in _walk(root):
         rel = path.relative_to(root).as_posix()
+        supabase = supabase or _supabase_marker(root, path, rel)
+        edge = _EDGE_FUNCTION.search(rel)
+        if edge:
+            edge_functions.add(rel[: edge.start(1)] + edge.group(1))
         lang = LANGUAGES.get(path.suffix.lower())
         if _TEST_FILE.match(path.name):
             st.test_files += 1
@@ -205,7 +227,10 @@ def detect(root: Path) -> Stack:
     st.frameworks += [fw for dep, fw in JS_FRAMEWORKS.items() if dep in js]
     st.test_frameworks += [t for dep, t in PY_TEST.items() if dep in py]
     st.test_frameworks += [t for dep, t in JS_TEST.items() if dep in js]
-    st.services = sorted({svc for dep, svc in SERVICES.items() if dep in py or dep in js})
+    st.services = sorted({svc for dep, svc in SERVICES.items() if dep in py or dep in js}
+                         | ({SUPABASE} if supabase or edge_functions else set()))
+    if edge_functions:
+        st.frameworks.append("deno")
     if "[tool.pytest" in _text(root / "pyproject.toml"):
         st.test_frameworks.append("pytest")
     st.frameworks = list(dict.fromkeys(st.frameworks))
@@ -224,9 +249,10 @@ def detect(root: Path) -> Stack:
     backend = [fw for fw in st.frameworks if fw in TEST_CLIENT]
     if backend:
         st.test_client = TEST_CLIENT[backend[0]]
-    if st.services or st.has_compose:
+    external = [svc for svc in st.services if svc != SUPABASE]
+    if external or st.has_compose:
         st.verification_level = "docker"
-        st.notes.append("Usa servicios externos (" + ", ".join(st.services or ["docker compose"]) +
+        st.notes.append("Usa servicios externos (" + ", ".join(external or ["docker compose"]) +
                         "): las comprobaciones de despliegue y del motor de base de datos necesitan Docker (nivel 3, "
                         "todavía no disponible); la lógica de la app se puede probar en proceso.")
     elif backend:
@@ -235,6 +261,10 @@ def detect(root: Path) -> Stack:
         st.verification_level = "browser"
     else:
         st.verification_level = "local-process"
+    if SUPABASE in st.services:
+        edge = f" (funciones edge en Deno: {len(edge_functions)})" if edge_functions else ""
+        st.notes.append(f"Supabase{edge}: `code-police supabase` revisa sin conexión RLS, políticas, funciones, "
+                        "vistas, buckets, funciones edge y la llave service_role en el frontend (el brief lo resume).")
     if st.large:
         graph_note = ("`code-police brief` construye el mapa de graphify (solo código, sin IA)."
                       if find_tool("graphify", root) else

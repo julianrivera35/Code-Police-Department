@@ -18,17 +18,21 @@ from code_police.planner import plan
 from code_police.redact import clean_text, one_line, safe_line
 from code_police.sandbox import is_private_name
 from code_police.scan import FINDINGS_FILE, run_scan
-from code_police.stack import Stack, detect
+from code_police.stack import SUPABASE, Stack, detect
+from code_police.supabase import review as supabase_review
+from code_police.supabase import summary_lines as supabase_summary
 from code_police.surface import map_surface
 
 ROUTES_FILE = "superficie.json"
 CHECKS_FILE = "busquedas.json"
+SUPABASE_FILE = "supabase.json"
 DETAIL_WIDTH = 170
 # The brief is read in full at the start of every run: lists are capped, the rest stays in code-police-out/.
 MAX_FINDINGS = 30
 MAX_ROUTES = 40
 MAX_MODULES = 25
 MAX_RISKS = 20
+MAX_SUPABASE = 12
 
 
 def _capped(items: list[str], limit: int, where: str) -> list[str]:
@@ -161,6 +165,17 @@ def _check_lines(project: Path, out: Path) -> list[str]:
     return lines
 
 
+def _supabase_lines(project: Path, out: Path) -> list[str]:
+    data = supabase_review(project)
+    atomic_write(out / SUPABASE_FILE, json.dumps(data, ensure_ascii=False, indent=1))
+    lines = supabase_summary(data)
+    lines += [f"- [{i['id']}] {i['file']}:{i['line']} {i['text']}" for i in data["issues"][:MAX_SUPABASE]]
+    if data["issues_total"] > MAX_SUPABASE:
+        lines.append(f"… y {data['issues_total'] - MAX_SUPABASE} más en code-police-out/{SUPABASE_FILE} o "
+                     "`code-police supabase`")
+    return lines + [f"· {note}" for note in data["notes"]] + [data["note"]]
+
+
 def build_brief(project: Path) -> str:
     project = project.resolve()
     out = out_dir(project)
@@ -172,6 +187,7 @@ def build_brief(project: Path) -> str:
         ("Plan", _plan_lines(project, surface)),
         ("Escaneo", _scan_lines(project)),
         ("Superficie", _surface_lines(surface, out)),
+        *([("Supabase", _supabase_lines(project, out))] if SUPABASE in st.services else []),
         ("Búsquedas rápidas", _check_lines(project, out)),
     ]
     sections = [(title, [one_line(line) for line in lines]) for title, lines in sections]

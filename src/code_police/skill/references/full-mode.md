@@ -16,6 +16,7 @@ All traffic to a running app goes through `code-police http`. Never use `curl`, 
 |---|---|---|
 | 1 · in-process | a test with the framework's test client (`test_client` in the stack output), temporary database, dummy secrets | app logic: injection, access control (IDOR, admin routes), forged sessions, reflected XSS, headers, cookies, rate limits, race conditions (threads in the test) |
 | 2 · local process | `code-police serve` + `code-police http` | what only the real server shows (debug consoles, server headers), apps without a test client, and attacks the user wants to see against a running app with a duplicated database |
+| Supabase · local database | `code-police supabase start`, `test`, `stop` (Docker and the Supabase CLI; section Supabase below) | RLS and grants of Supabase projects: SB1, SB2, SB4, SB5, SB6 |
 | 3 · Docker | not available yet | image contents, several services, PostgreSQL/MySQL-specific payloads, ZAP/Nuclei |
 | browser | not available yet | frontend-only behaviour (DOM XSS, client-side routing): findings stay *possible* |
 | — · no attack | read code, versions, config | dependencies, weak hashing, secrets in code or git history |
@@ -72,6 +73,16 @@ Follow `references/testing.md` for everything about writing and running tests (i
    - After a login that redirects, the identity keeps the session cookie for the next requests; to see the login response itself, use `--no-follow`.
 6. **After each attack that may change data**: `code-police db diff FILE --summary` gives the counts per table (without `--summary`, the rows added, removed and the columns changed; secret columns only say they changed), then `code-police db restore FILE`. To look at test data, `code-police db query FILE "SELECT …"` reads (only reads) the test database, with secrets masked. If `restore` says the database is locked, the app left a transaction open (worth reporting): `code-police stop`, restore, `serve --reuse-sandbox` again.
 7. When done: `code-police stop`.
+
+### Supabase (local database)
+
+For Supabase projects with `supabase/config.toml` (or `config.jsonc`). It confirms the database side, where their access control lives; edge functions (SB7, SB8) and keys (SB9) stay *confirmed in code*.
+
+- **In the plan (Step 2), and ask** (SKILL.md rule 6): the first start downloads Supabase's images from the internet (about 3.4 GB with CLI 3.6: the database, plus the auth, storage and realtime images it uses to create their schemas); the containers use Docker's own network, outside Code Police's block; Docker opens the database port to the local network while it runs (test data only, local default password): `start` refuses that unless the user accepts it (`--allow-all-interfaces`) or sets Docker Desktop to publish on 127.0.0.1 only (Settings → Docker Engine, `"ip": "127.0.0.1"`). Needs Docker and the Supabase CLI (`code-police doctor`).
+- `code-police supabase start`: builds the copy if needed, copies the project's SQL under `supabase/` into it (the copy leaves `.sql` files out), gives the copy its own `project_id` and free ports, and starts only the database, which applies the migrations and the seed. It refuses SQL that calls out of the database (HTTP, `pg_cron`, `dblink`): ask the user, then `--allow-outbound`, or leave that finding *possible*. If the seed looks like real personal data, ask first or use `--no-seed`. Never run the `supabase` CLI yourself.
+- `code-police supabase test` (`--from-static`: only the tables of the brief's SB1, SB2 and SB5; `--table T`, repeatable): as `anon` and as test user A, who owns no row (B is "the other user"; a row of B is added when the table accepts it), it reads, creates, changes and deletes in transactions that are always undone, and counts rows: never their contents. An `EXPUESTO` line is *confirmed by exploit – Supabase local*, with the evidence file it prints; `0` on a table with rows means RLS held; *inconcluso* (no rows) leaves the finding *confirmed in code*: suggest adding test data to the seed. It also lists `SECURITY DEFINER` functions `anon` may execute and public buckets, read from the database (privileges, never executed).
+- Only the database runs, without Supabase's API: a supabase-js frontend cannot use it. An app that connects to Postgres directly needs the port that `start` prints, approved by the user, with `serve --allow-port PORT`.
+- At the end, `code-police supabase stop` (`code-police stop` stops it too): containers and data are deleted.
 
 ### Step 5 – Report
 

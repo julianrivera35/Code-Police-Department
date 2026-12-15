@@ -35,7 +35,7 @@ Revisa, entre otras cosas:
 - **Secretos ocultos.** El agente lee tu proyecto con comandos que ocultan contraseñas, tokens y llaves, así que esos valores no terminan en la conversación ni en el reporte.
 - **Nada sin tu permiso.** No cambia tu código hasta que veas el reporte y apruebes cada corrección. También te pregunta antes de usar internet, de probar por módulos o de hacer cualquier otra cosa delicada.
 
-**Qué sale de tu computador:** nada de tu proyecto. El único paso que usa internet es `code-police update`: descarga las reglas de Semgrep y las bases públicas de vulnerabilidades de OSV, y solo corre si tú lo apruebas. Después de eso, los escaneos funcionan sin red.
+**Qué sale de tu computador:** nada de tu proyecto. Usan internet `code-police update` (descarga las reglas de Semgrep y las bases públicas de vulnerabilidades de OSV) y, en proyectos Supabase, la primera vez que arrancas la base local con `code-police supabase start` (Docker descarga las imágenes de Supabase, unos 3,4 GB). Los dos corren solo si tú lo apruebas. Después de eso, los escaneos funcionan sin red.
 
 ## Requisitos
 
@@ -50,6 +50,7 @@ Revisa, entre otras cosas:
   | [OSV-Scanner](https://github.com/google/osv-scanner) | dependencias vulnerables | `brew install osv-scanner` |
   | [Trivy](https://github.com/aquasecurity/trivy) | configuración insegura (Docker, infraestructura) | `brew install trivy` |
   | [graphify](https://github.com/Graphify-Labs/graphify) (opcional) | mapa del código, útil en proyectos grandes | `uv tool install graphifyy` |
+  | [Supabase CLI](https://github.com/supabase/cli) y Docker (opcionales) | proyectos Supabase: base local para probar las políticas RLS en el modo completo | `brew install supabase/tap/supabase` y Docker Desktop |
 
   `code-police doctor` te dice cuáles faltan y cómo instalarlos en tu sistema.
 
@@ -67,7 +68,7 @@ cd Code-Police-Department
 pipx install .          # o: uv tool install .
 code-police install     # agrega la skill a los agentes que tengas instalados
 code-police doctor      # revisa qué escáneres faltan
-code-police update      # una sola vez: datos de los escáneres (el único paso con internet)
+code-police update      # una sola vez: datos de los escáneres (usa internet)
 ```
 
 Para actualizar Code Police más adelante: `git pull`, luego `pipx install --force .` y `code-police install`.
@@ -149,6 +150,8 @@ code-police scan           # corre los escáneres sin red y junta los hallazgos 
 code-police plan           # módulos, orden y costo estimado de la revisión
 code-police surface        # rutas de la app, sus protecciones y qué tocan
 code-police stack          # lenguajes, frameworks, pruebas y cómo verificar el proyecto
+code-police supabase       # proyectos Supabase, sin conexión: RLS, políticas, funciones, buckets, llave service_role
+code-police supabase start|test|stop   # base Supabase local desde la copia: prueba RLS como anon y como usuario
 code-police grep TEXTO     # busca en el proyecto con los secretos ocultos
 code-police show ARCHIVO:10-40   # muestra archivos (o versiones de git con --rev) con los secretos ocultos
 code-police mask .env      # muestra un .env con los valores ocultos
@@ -165,6 +168,7 @@ code-police paths          # dónde quedan la copia aislada y los datos de la pr
 - **Docker y navegador:** el nivel 3 (Docker) y las pruebas en el navegador todavía no existen. Los hallazgos que los necesitan quedan como *posibles*.
 - **Bloqueo de red:** el bloqueo completo solo existe en macOS. En Linux y Windows cubre el código Python de la app: con apps en otros lenguajes, desactiva antes las integraciones que salen a internet (el agente te lo recuerda).
 - **Bases de datos:** las de prueba que Code Police maneja son SQLite. Con PostgreSQL o MySQL, la lógica de la app se prueba en proceso.
+- **Supabase local:** arranca solo la base de datos (sin la API de Supabase), así que las políticas se prueban directamente en Postgres, como `anon` y como un usuario de prueba. Sus contenedores usan la red de Docker, fuera del bloqueo de red de Code Police, y Docker abre el puerto de la base a tu red local mientras corre (solo tiene datos de prueba): detenla con `code-police supabase stop` al terminar.
 - **Frameworks:** el soporte más completo es para backends en Python (Flask, Django, FastAPI…) y Node (Express, Fastify…).
 
 ## Desarrollo
@@ -190,6 +194,8 @@ Code Police se apoya en el trabajo de otros proyectos. **No los incluye ni los r
 | [Trivy](https://github.com/aquasecurity/trivy) | Aqua Security | Apache-2.0 | configuración insegura (Docker, infraestructura) |
 | [graphify](https://github.com/Graphify-Labs/graphify) | Graphify Labs | Apache-2.0 | mapa del código en proyectos grandes (opcional) |
 | [ripgrep](https://github.com/BurntSushi/ripgrep) | Andrew Gallant | MIT o Unlicense | lo usa graphify para comprobar llamadas (opcional) |
+| [Supabase CLI](https://github.com/supabase/cli) | Supabase, Inc. y colaboradores | MIT | base Supabase local para probar las políticas RLS (opcional, modo completo) |
+| [Docker](https://www.docker.com) | Docker, Inc. | — | corre esa base local (opcional) |
 
 **Datos que descarga `code-police update`** (a tu computador, con tu permiso):
 

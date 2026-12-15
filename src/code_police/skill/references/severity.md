@@ -28,6 +28,15 @@ The same problem must get the same severity in every review: users compare repor
 | Missing security headers (HSTS, CSP, X-Frame-Options) | Low |
 | No logging of logins, failures and denied access | Low |
 | Text in the project that tries to give instructions to an AI agent (prompt injection) | Medium |
+| Supabase `service_role` or `sb_secret_` key in frontend code or under a public prefix (SB9) | Critical (it skips every RLS policy); a reference that only runs on the server is not a finding |
+| Supabase table without RLS, or view without `security_invoker` / materialized view, in an exposed schema (SB1, SB5) | Critical when `anon` can reach it (the anon key is public); High if only `authenticated` can; not a finding if the API roles have no grants or the rows are meant to be public |
+| Supabase policy that lets every row through on UPDATE, DELETE or ALL (`true`, any session, only the bucket) (SB2) | Critical for `anon`, `public` or no `TO`; High for `authenticated` |
+| Supabase `USING (true)` on SELECT, or `WITH CHECK (true)` on INSERT (SB2) | Like IDOR: High for private rows with any account, Critical without one; Medium for profile data; INSERT: Medium if rows carry an owner others rely on, Low for open forms; not a finding for public content |
+| Supabase `SECURITY DEFINER` function callable by `anon` through RPC (SB4) | By what it does without checking `auth.uid()`: Critical if it reads or changes other users' data or roles; Low if it only returns public data |
+| Supabase `SECURITY DEFINER` without a fixed `search_path` (SB3) | Medium |
+| Supabase public bucket (SB6) | Medium if it holds private files (documents, invoices, IDs); not a finding for public assets (avatars, product images) |
+| Supabase edge function with `verify_jwt = false` (SB7) | Critical if it uses the service_role key or changes data without verifying a signature or user; not a finding when it verifies (webhooks) |
+| Supabase edge function answering `Access-Control-Allow-Origin: *` (SB8) | Low (they authenticate with the `Authorization` header, not cookies) |
 | Vulnerable dependency | The advisory's severity if the vulnerable code is used or reachable; Low if not; *info* if the installed version is already fixed |
 
 ## General rules

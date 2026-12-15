@@ -44,7 +44,10 @@ TEST_DATA_DIR = "datos-prueba"  # random passwords, login forms: kept by `sandbo
 KEPT_PREVIOUS = 3
 # What Code Police itself keeps in the run folder. Anything else (test credentials, scripts, snapshots of the
 # old copy) belongs to an earlier test session and is moved aside when a fresh copy is built.
-_RUN_ENTRIES = {SANDBOX, "home", "tmp", "netguard", "service.log", "service.json", PREVIOUS_DIR}
+# The local Supabase's state and private home (supabase_local) stay too: without its state, `stop` could not
+# remove containers that are still running.
+_RUN_ENTRIES = {SANDBOX, "home", "tmp", "netguard", "service.log", "service.json", PREVIOUS_DIR,
+                "supabase-local.json", "supabase-home"}
 
 USER_CONTENT_DIRS = frozenset({"uploads", "upload", "media", "storage", "user_uploads", "user-uploads",
                                "attachments", "instance"})

@@ -153,8 +153,9 @@ def find_tool(command: str, project: Path | None = None) -> str | None:
     """
     roots = _project_roots(project)
     entries = os.environ.get("PATH", "").split(os.pathsep)
-    # uv and pipx install tools in ~/.local/bin; an agent opened before the install may not have it on PATH yet.
-    entries.append(str(Path.home() / ".local" / "bin"))
+    # uv and pipx install tools in ~/.local/bin, Docker Desktop its CLI in ~/.docker/bin (macOS): an agent opened
+    # before the install may not have them on PATH yet. Where a folder does not exist (Windows), nothing is found.
+    entries += [str(Path.home() / ".local" / "bin"), str(Path.home() / ".docker" / "bin")]
     for entry in entries:
         if not entry or not os.path.isabs(entry):
             continue

@@ -134,6 +134,29 @@ Every item has an id and a *quick check*: its result is already in `code-police 
 - **EN2** Tests and seeds do not use real personal data.
   *Quick check:* seeds and fixtures: real-looking personal data?
 
+## Supabase · A01 (except where noted) · ISO 8.3, 8.26
+
+Only when the stack lists `supabase`; otherwise one line covers the section: `SB1-SB9 · no aplica · sin Supabase`. Quick checks: the brief's `Supabase` section (`code-police supabase` lists every line). The anon key ships in the frontend, so anything the `anon` role can do, anyone can do. Full mode confirms SB1, SB2, SB4, SB5 and SB6 against a local Supabase (`references/full-mode.md`, Supabase).
+
+- **SB1** Every table in a schema the API exposes (`public`, or `[api] schemas`) has RLS enabled, and no later migration disables it.
+  *Quick check:* SB1 lines; confirm no other migration enables it (dynamic `DO`/`EXECUTE`) and the table is not revoked from `anon`.
+- **SB2** Policies do not let every row through: `USING (true)` / `WITH CHECK (true)`, `auth.uid() IS NOT NULL` or only `bucket_id = '…'` on writes; owner checks compare a column with `auth.uid()`. No `TO` clause means every role, `anon` included.
+  *Quick check:* SB2 lines; for SELECT, decide whether those rows are meant to be public.
+- **SB3** `SECURITY DEFINER` functions fix `search_path` (`SET search_path = ''`) and qualify names (A02, CWE-426).
+  *Quick check:* SB3 lines.
+- **SB4** `SECURITY DEFINER` functions in exposed schemas are revoked from `anon` (Supabase grants it EXECUTE directly: `FROM public` is not enough) or check `auth.uid()` and the caller's rights themselves: anyone can call them through `/rest/v1/rpc/`.
+  *Quick check:* SB4 lines; read the body for its own checks.
+- **SB5** Views in exposed schemas use `security_invoker = true` (otherwise they run as their owner and skip RLS); materialized views never apply RLS and need their grants revoked.
+  *Quick check:* SB5 lines.
+- **SB6** Buckets holding private files are not public (SQL, `config.toml`/`config.jsonc`, `createBucket`).
+  *Quick check:* SB6 lines; what the bucket stores.
+- **SB7** Edge functions keep `verify_jwt` on, or verify the caller themselves: a webhook signature or `auth.getUser()` (A07, CWE-306).
+  *Quick check:* SB7 line says whether the function uses the service_role key and whether a verification is visible.
+- **SB8** Edge functions do not answer `Access-Control-Allow-Origin: *` when they act for the logged-in user.
+  *Quick check:* SB8 lines.
+- **SB9** The `service_role` key (or an `sb_secret_` key) never reaches the browser: not in frontend code, not under a public prefix (`VITE_`, `NEXT_PUBLIC_`, `EXPO_PUBLIC_`, `REACT_APP_`), not in bundler config (A04, CWE-798). Files under `supabase/functions/` are server-side.
+  *Quick check:* SB9 lines; for "parece del frontend", check whether the file only runs on the server.
+
 ## Clean code that affects security
 
 - **CC1** Very long functions or duplicated validation logic (one copy gets fixed, the other does not).

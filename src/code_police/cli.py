@@ -11,7 +11,20 @@ import subprocess
 import sys
 from pathlib import Path
 
-from code_police import __version__, appserver, evidence, graph, netguard, offline, probe, procs, service, sqlitedb
+from code_police import (
+    __version__,
+    appserver,
+    evidence,
+    graph,
+    netguard,
+    offline,
+    probe,
+    procs,
+    service,
+    sqlitedb,
+    supabase,
+    supabase_local,
+)
 from code_police.brief import build_brief
 from code_police.checks import CHECKS, run_checks
 from code_police.doctor import as_json_dict, check_tools
@@ -268,6 +281,49 @@ def _cmd_stack(args: argparse.Namespace) -> int:
     return 0
 
 
+SUPABASE_ACTIONS = ("start", "test", "stop")
+
+
+def _cmd_supabase(args: argparse.Namespace) -> int:
+    if args.action not in SUPABASE_ACTIONS:  # a folder: the static review
+        data = supabase.review(_project_arg(args.action))
+        lines = supabase.text_lines(data)
+    elif args.action == "start":
+        data = supabase_local.start(project_root(), allow_outbound=args.allow_outbound, seed=not args.no_seed,
+                                    allow_all_interfaces=args.allow_all_interfaces)
+        lines = _supabase_started(data)
+    elif args.action == "stop":
+        stopped = supabase_local.stop(project_root())
+        data = {"stopped": stopped}
+        lines = ["Supabase local detenido y borrado (contenedores y datos)." if stopped
+                 else "No había ningún Supabase local de Code Police."]
+    else:
+        data = supabase_local.run_tests(project_root(), tables=args.table, from_static=args.from_static)
+        lines = supabase_local.text_lines(data)
+    if args.json:
+        print(_dump(data, ensure_ascii=False))
+    else:
+        print("\n".join(one_line(line) for line in lines))
+    return 0
+
+
+def _supabase_started(data: dict) -> list[str]:
+    port = data["database"].rsplit(":", 1)[1]
+    lines = [f"Supabase local listo (solo la base de datos), desde la copia aislada: {data['workdir']}",
+             f"Proyecto local {data['project_id']} · base {data['database']} · archivos SQL copiados a la copia: "
+             f"{data['sql_files_copied']} · seed: {'aplicado' if data['seed'] else 'no'}",
+             "Red: los contenedores usan la red de Docker, fuera del bloqueo de red de Code Police."]
+    if data["exposed"]:
+        lines.append(f"Aviso: Docker publica la base en todas las interfaces ({', '.join(data['exposed'])}), con el "
+                     "permiso del usuario: mientras corre, otros equipos de tu red podrían conectarse a ella "
+                     "(contraseña local por defecto, solo datos de prueba). Detenla al terminar.")
+    if data["outbound"]:
+        lines.append(f"Llamadas fuera de la base permitidas por el usuario: {'; '.join(data['outbound'][:5])}")
+    lines.append(f"Siguiente: `code-police supabase test`. Si la app de prueba debe conectarse a esta base, necesita "
+                 f"`--allow-port {port}` (con el sí del usuario). Al terminar: `code-police supabase stop`.")
+    return lines
+
+
 def _parse_pairs(items: list[str] | None, sep: str, what: str) -> dict[str, str]:
     pairs = {}
     for item in items or []:
@@ -357,6 +413,8 @@ def _cmd_stop(args: argparse.Namespace) -> int:
     stopped = service.stop(project)
     evidence.harden_pending(project)
     print("App detenida." if stopped else "No había ninguna app corriendo.")
+    if supabase_local.is_running(project) and supabase_local.stop(project):
+        print("Supabase local detenido y borrado (contenedores y datos).")
     sessions = real_subdir(project, OUT_DIR, appserver.SESSIONS_DIR)  # never through a symlink
     if sessions is not None:
         shutil.rmtree(sessions, ignore_errors=True)  # test cookies are useless once the app is gone
@@ -541,7 +599,7 @@ def _cmd_checks(args: argparse.Namespace) -> int:
 
 
 def _cmd_update(args: argparse.Namespace) -> int:
-    print("Descargando los datos de los escáneres (el único paso de Code Police que usa internet)…")
+    print("Descargando los datos de los escáneres (usa internet)…")
     for tool, result in offline.update(project_root()).items():
         print(f"  {tool}: {result}")
     print(f"Guardados en {offline.data_dir()}. Desde ahora los escaneos funcionan sin red.")
@@ -652,6 +710,29 @@ def build_parser() -> argparse.ArgumentParser:
     p_stack.add_argument("path", nargs="?", default=".", help="Carpeta del proyecto (por defecto la actual).")
     p_stack.add_argument("--json", action="store_true", help="Salida compacta en JSON (para el agente).")
     p_stack.set_defaults(func=_cmd_stack)
+
+    p_supabase = sub.add_parser(
+        "supabase", help="Proyectos Supabase. Sin acción: revisión sin conexión (RLS, políticas, funciones, vistas, "
+                         "buckets, funciones edge, llave service_role). start/test/stop: base local desde la copia "
+                         "aislada para probar las políticas (modo completo).")
+    p_supabase.add_argument("action", nargs="?", default=".", metavar="start|test|stop|CARPETA",
+                            help="start: arranca la base local (descarga imágenes de Docker la primera vez); test: "
+                                 "prueba RLS como anon y como un usuario; stop: la detiene y borra. Otra cosa: la "
+                                 "carpeta a revisar sin conexión (por defecto la actual).")
+    p_supabase.add_argument("--json", action="store_true", help="Salida en JSON (para el agente).")
+    p_supabase.add_argument("--table", action="append", metavar="TABLA",
+                            help="test: solo estas tablas (esquema.tabla o tabla). Se puede repetir.")
+    p_supabase.add_argument("--from-static", action="store_true",
+                            help="test: solo las tablas y vistas con avisos de la revisión sin conexión "
+                                 "(SB1, SB2, SB5).")
+    p_supabase.add_argument("--no-seed", action="store_true", help="start: no aplicar el seed de la copia.")
+    p_supabase.add_argument("--allow-all-interfaces", action="store_true",
+                            help="start: aceptar que Docker publique la base para toda la red local (solo con "
+                                 "permiso del usuario).")
+    p_supabase.add_argument("--allow-outbound", action="store_true",
+                            help="start: arrancar aunque el SQL haga llamadas fuera de la base (HTTP, pg_cron, "
+                                 "dblink). Solo con el sí explícito del usuario.")
+    p_supabase.set_defaults(func=_cmd_supabase)
 
     p_sandbox = sub.add_parser("sandbox",
                                help="Crea la copia aislada del proyecto (sin .env, bases de datos ni subidas).")
@@ -784,7 +865,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_paths.set_defaults(func=_cmd_paths)
 
     p_update = sub.add_parser("update", help="Descarga las reglas de Semgrep y la base de OSV para escanear sin red. "
-                                              "Es el único comando que usa internet: solo con permiso del usuario.")
+                                              "Usa internet: solo con permiso del usuario.")
     p_update.set_defaults(func=_cmd_update)
 
     p_show = sub.add_parser("show",
@@ -821,7 +902,7 @@ def build_parser() -> argparse.ArgumentParser:
 # Errors that mean "this cannot be done safely or as asked": a clear message, exit code 2.
 _EXPECTED_ERRORS = (ValueError, re.error, OSError, service.ServiceError, procs.ProcessToolError, SandboxError,
                     UnsafePathError, sqlitedb.DbError, InstallError, ShowError, subprocess.SubprocessError,
-                    sqlite3.Error)
+                    sqlite3.Error, supabase_local.SupabaseLocalError)
 
 
 def _utf8_output() -> None:
