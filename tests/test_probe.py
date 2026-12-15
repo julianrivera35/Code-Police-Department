@@ -54,3 +54,12 @@ def test_hide_secret_line_catches_credential_columns():
                    "E   AssertionError: remember_token copiado sigue valiendo: 200"):
         assert hide_secret_line(result) == result  # test results stay readable
     assert hide_secret_line("INFO  [alembic] Running upgrade -> 0db93da93d6b") != HIDDEN_LINE
+
+
+def test_windows_paths_are_not_taken_for_secrets():
+    from code_police.redact import hide_secret_line, mask_secret_values
+
+    path = r"cwd C:\Users\ana\AppData\Local\code-police\tienda-c5bfab0ceaaa\sandbox"
+    assert mask_secret_values(path) == path  # "C:" is a drive, not a user before a password
+    assert hide_secret_line(path) == path
+    assert "Hunter2" not in mask_secret_values("admin:Hunter2-Admin!")  # a real user:password still is

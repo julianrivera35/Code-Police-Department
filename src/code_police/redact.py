@@ -139,7 +139,7 @@ def hide_secret_line(line: str) -> str:
 
 
 _QUOTED_VALUE = re.compile(r"([`'\"])([^`'\"\s]{6,})\1")  # no spaces: sentences are not secrets
-_HIGH_ENTROPY = re.compile(r"(?<![\w/.-])(?=[A-Za-z0-9_\-]*\d)(?=[A-Za-z0-9_\-]*[A-Za-z])[A-Za-z0-9_\-]{16,}")
+_HIGH_ENTROPY = re.compile(r"(?<![\w/\\.-])(?=[A-Za-z0-9_\-]*\d)(?=[A-Za-z0-9_\-]*[A-Za-z])[A-Za-z0-9_\-]{16,}")
 # scheme://user:password@host — the password part (also redis://:password@host).
 _URL_CREDENTIALS = re.compile(r"(?P<head>\b[a-zA-Z][a-zA-Z0-9+.-]*://[^\s:/@]*):(?P<pw>[^\s@/]+)@")
 # Long base64 runs: PEM bodies, keys, tokens.
@@ -151,8 +151,9 @@ _UNQUOTED_VALUE = re.compile(r"(?P<name>[A-Za-z_][\w.-]*)(?P<sep>\s*(?::|=)\s*)"
 _CODE_LIKE = re.compile(r"^(?:None|null|nil|true|false|True|False|str|int|bytes|bool|float|Any|dict|list|tuple|object|"
                         r"required|optional|[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+|\$.*|%.*|\{.*|<.*)$")
 # "admin / Hunter2-Admin!", "alice:Wonderland99": a user followed by something shaped like a password.
-# A password-shaped token: no spaces, and none of the characters that make it code (brackets, quotes, =, commas).
-_TOKEN_CHARS = r"[^\s/:()\[\]{}<>\"'`=,;]"
+# A password-shaped token: no spaces, and none of the characters that make it code (brackets, quotes, =, commas)
+# or a path (slashes: `C:\Users\…` is a drive and a folder, not a user and a password).
+_TOKEN_CHARS = r"[^\s/\\:()\[\]{}<>\"'`=,;]"
 _T = _TOKEN_CHARS + "*"  # inside the candidate token only
 _PASSWORD_LIKE = (rf"(?:(?={_T}[A-Z])(?={_T}[a-z])(?={_T}\d)|(?={_T}[A-Za-z])(?={_T}\d)(?={_T}[!@#$%^&*?]))"
                   rf"{_TOKEN_CHARS}{{6,}}(?!{_TOKEN_CHARS})")
