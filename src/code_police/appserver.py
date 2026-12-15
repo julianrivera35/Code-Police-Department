@@ -9,9 +9,10 @@ Safety properties:
 - **Own address only.** Code Police asks the OS which TCP sockets *its own
   process tree* listens on, records the exact ``(host, port)``, and before every
   request checks that pair is still owned by that tree and still loopback-only.
-- **No stray kills.** The state file records the process start time and a random
-  run id placed in the app's environment; ``stop`` signals nothing unless both
-  still match, so a reused PID or a planted state file cannot redirect a kill.
+- **No stray kills.** The state file records the process id and its start time;
+  ``stop`` signals nothing unless both still match, so a reused PID or a planted
+  state file cannot redirect a kill. Stopping reaches everything the app started
+  (its process group on macOS and Linux, its process tree on Windows: ``procs``).
 - **No orphans.** State is saved right after the process starts, and an
   interrupted or failed start stops it.
 """
@@ -22,13 +23,13 @@ import json
 import os
 import secrets
 import shutil
-import signal
 import subprocess
+import sys
 import time
 from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 
-from code_police import netblock
+from code_police import netblock, procs
 from code_police.guard import LocalOnlyError, check_address, free_local_port
 from code_police.paths import (
     OUT_DIR,
@@ -40,7 +41,6 @@ from code_police.paths import (
     read_regular,
     real_subdir,
     run_dir,
-    system_tool,
 )
 from code_police.redact import hide_secret_line, safe_line
 from code_police.sandbox import SANDBOX, make_sandbox
@@ -53,7 +53,11 @@ START_POLL_SECONDS = 0.3
 STOP_GRACE_SECONDS = 3.0
 
 # Variables the app inherits from the agent's shell; everything else must be passed explicitly.
-_INHERITED = ("PATH", "LANG", "LANGUAGE", "TZ", "TERM", "SHELL", "USER", "LOGNAME", "SYSTEMROOT")
+# The Windows ones are what any program needs to start there (system folders, shell, executable extensions).
+_INHERITED = ("PATH", "LANG", "LANGUAGE", "TZ", "TERM", "SHELL", "USER", "LOGNAME",
+              "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "COMSPEC", "PATHEXT", "PROGRAMFILES", "PROGRAMFILES(X86)",
+              "PROGRAMW6432", "COMMONPROGRAMFILES", "PROGRAMDATA", "PROCESSOR_ARCHITECTURE",
+              "NUMBER_OF_PROCESSORS", "OS", "USERNAME")
 
 
 class ServiceError(RuntimeError):
@@ -90,51 +94,6 @@ class ServiceState:
             raise ServiceError(f"El estado de la app está dañado ({exc}); ejecuta `code-police stop`.") from None
 
 
-def _ps(*args: str) -> str:
-    ps = system_tool("ps")
-    if ps is None:
-        raise ServiceError("No encuentro `ps` en las carpetas del sistema.")
-    return subprocess.run([ps, *args], capture_output=True, text=True, check=False).stdout
-
-
-def _start_time(pid: int) -> str:
-    return _ps("-o", "lstart=", "-p", str(pid)).strip()
-
-
-def _descendants(root_pid: int) -> set[int]:
-    children: dict[int, list[int]] = {}
-    for line in _ps("-A", "-o", "pid=", "-o", "ppid=").splitlines():
-        parts = line.split()
-        if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
-            children.setdefault(int(parts[1]), []).append(int(parts[0]))
-    found, stack = {root_pid}, [root_pid]
-    while stack:
-        for child in children.get(stack.pop(), []):
-            if child not in found:
-                found.add(child)
-                stack.append(child)
-    return found
-
-
-def listeners(root_pid: int) -> list[tuple[str, int]]:
-    """(host, port) pairs on which the process tree of ``root_pid`` listens for TCP."""
-    lsof = system_tool("lsof")
-    if lsof is None:
-        raise ServiceError("No se encontró `lsof`, necesario para verificar qué puerto abre la app.")
-    pids = ",".join(str(p) for p in sorted(_descendants(root_pid)))
-    out = subprocess.run([lsof, "-nP", "-a", "-iTCP", "-sTCP:LISTEN", "-p", pids, "-Fn"],
-                         capture_output=True, text=True, check=False).stdout
-    result: list[tuple[str, int]] = []
-    for line in out.splitlines():
-        if not line.startswith("n"):
-            continue
-        host, _, port = line[1:].rpartition(":")
-        pair = (host.strip("[]"), int(port)) if port.isdigit() else None
-        if pair and pair not in result:
-            result.append(pair)
-    return result
-
-
 def _is_loopback(host: str) -> bool:
     try:
         check_address(host)
@@ -155,14 +114,9 @@ def _log_tail(path: Path, lines: int = 15) -> str:
 
 def _is_ours(state: ServiceState) -> bool:
     """The PID still belongs to the process Code Police started (not a reused PID)."""
-    if not state.pid or not state.started:
+    if not state.pid or not state.started or not procs.leads_group(state.pid):
         return False
-    try:
-        if os.getpgid(state.pid) != state.pid:
-            return False
-    except ProcessLookupError:
-        return False
-    return _start_time(state.pid) == state.started
+    return procs.start_time(state.pid) == state.started
 
 
 def stop(project: Path) -> bool:
@@ -172,15 +126,7 @@ def stop(project: Path) -> bool:
     except ServiceError:
         return False
     if _is_ours(state):
-        try:
-            os.killpg(state.pid, signal.SIGTERM)
-            deadline = time.monotonic() + STOP_GRACE_SECONDS
-            while time.monotonic() < deadline:
-                time.sleep(0.1)
-                os.killpg(state.pid, 0)
-            os.killpg(state.pid, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError):
-            pass
+        procs.stop_tree(state.pid, STOP_GRACE_SECONDS)
     (base / STATE_FILE).unlink(missing_ok=True)
     return True
 
@@ -195,11 +141,12 @@ def is_running(project: Path) -> bool:
 def _child_env(base: Path, extra: dict[str, str], inherit: list[str], port: str, run_id: str,
                allow_network: bool = False) -> dict[str, str]:
     home = ensure_private_dir(base / "home")
+    tmp = ensure_private_dir(base / "tmp")
     env = {k: os.environ[k] for k in _INHERITED if k in os.environ}
     env.update({k: v for k, v in os.environ.items() if k.startswith("LC_")})
     env.update({k: os.environ[k] for k in inherit if k in os.environ})
     env.update({
-        "HOME": str(home), "TMPDIR": str(ensure_private_dir(base / "tmp")),
+        "HOME": str(home), "TMPDIR": str(tmp), **_windows_private_dirs(home, tmp),
         "HOST": "127.0.0.1", "BIND": "127.0.0.1", "PORT": port,
         "FLASK_RUN_HOST": "127.0.0.1", "FLASK_RUN_PORT": port, "PYTHONUNBUFFERED": "1",
         RUN_ID_VAR: run_id,
@@ -212,6 +159,15 @@ def _child_env(base: Path, extra: dict[str, str], inherit: list[str], port: str,
         env["PYTHONPATH"] = os.pathsep.join(p for p in (str(guard), extra.get("PYTHONPATH", "")) if p)
         env[NETGUARD_MARK_VAR] = str(mark)
     return env
+
+
+def _windows_private_dirs(home: Path, tmp: Path) -> dict[str, str]:
+    """On Windows, programs find the user's folders through these variables, not HOME: all point to the run folder."""
+    if sys.platform != "win32":
+        return {}
+    return {"USERPROFILE": str(home), "TEMP": str(tmp), "TMP": str(tmp),
+            "APPDATA": str(ensure_private_dir(home / "AppData" / "Roaming")),
+            "LOCALAPPDATA": str(ensure_private_dir(home / "AppData" / "Local"))}
 
 
 # Interactive debuggers (Werkzeug's, behind FLASK_DEBUG or `flask run --debug`) run any code typed into an
@@ -303,17 +259,26 @@ def network_status(base: Path, run_id: str, allowed: bool, system_block: bool) -
 _TOOL_DIRS = VENV_DIRS | {"node_modules"}  # and any other virtualenv (a folder with a pyvenv.cfg)
 
 
+def _comparable(text: str) -> str:
+    """A path as the file system compares it: case-insensitive on macOS and Windows, either slash on Windows."""
+    if sys.platform == "win32":
+        return os.path.normcase(text)
+    return text.casefold() if sys.platform == "darwin" else text
+
+
 def _real_project_path(text: str, project: Path) -> str | None:
     """The first absolute path in ``text`` that points into the real project outside its tool folders."""
+    haystack = _comparable(text)
     for root in {str(project), str(project.resolve())}:
-        start = text.find(root)
+        needle = _comparable(root)
+        start = haystack.find(needle)
         while start != -1:
-            rest = text[start + len(root):]
+            rest = haystack[start + len(needle):]
             if rest[:1] in ("", "/", "\\"):
                 first = rest.lstrip("/\\").split("/", 1)[0].split("\\", 1)[0]
                 if first not in _TOOL_DIRS and not (first and is_virtualenv(Path(root) / first)):
-                    return root + rest.split()[0] if rest else root
-            start = text.find(root, start + 1)
+                    return haystack[start:].split()[0]
+            start = haystack.find(needle, start + 1)
     return None
 
 
@@ -386,14 +351,6 @@ def _launch(base: Path, sandbox: Path, command: list[str], env: dict[str, str] |
     return _Launch(argv, child_env, port, run_id, bool(block))
 
 
-def _kill_group(pid: int) -> None:
-    """Stop a command and everything it started (it runs in its own process group)."""
-    try:
-        os.killpg(pid, signal.SIGKILL)
-    except (ProcessLookupError, PermissionError):
-        pass
-
-
 def start(
     project: Path,
     command: list[str],
@@ -424,13 +381,13 @@ def start(
     log_fd = os.open(log_path, flags, 0o600)
     try:
         proc = subprocess.Popen(launch.argv, cwd=sandbox, env=launch.env, stdout=log_fd, stderr=subprocess.STDOUT,
-                                stdin=subprocess.DEVNULL, start_new_session=True)
+                                stdin=subprocess.DEVNULL, **procs.POPEN_OPTIONS)
     except OSError as exc:
         raise ServiceError(f"No se pudo arrancar la app: {exc}") from None
     finally:
         os.close(log_fd)
 
-    state = ServiceState(proc.pid, _start_time(proc.pid), launch.run_id, launch.argv, str(sandbox), str(log_path))
+    state = ServiceState(proc.pid, procs.start_time(proc.pid), launch.run_id, launch.argv, str(sandbox), str(log_path))
     state.save(base)
     try:
         found = _wait_for_listeners(proc, timeout, log_path)
@@ -464,7 +421,7 @@ def _wait_for_listeners(proc: subprocess.Popen, timeout: float, log_path: Path) 
     while time.monotonic() < deadline:
         if proc.poll() is not None:
             raise ServiceError(f"La app terminó al arrancar (código {proc.returncode}).\n{_log_tail(log_path)}")
-        found = listeners(proc.pid)
+        found = procs.listeners(proc.pid)
         if found:
             return found
         time.sleep(START_POLL_SECONDS)
@@ -476,7 +433,7 @@ def verify_running(project: Path) -> ServiceState:
     state = ServiceState.load(run_dir(project))
     if not _is_ours(state):
         raise ServiceError("La app que Code Police inició ya no está corriendo.")
-    found = listeners(state.pid)
+    found = procs.listeners(state.pid)
     if (state.host, state.port) not in found:
         raise ServiceError(f"{state.host}:{state.port} ya no pertenece a la app que Code Police inició; "
                            "no se envía nada.")
@@ -526,13 +483,13 @@ def prepare(
     try:
         proc = subprocess.Popen(launch.argv, cwd=sandbox, env=launch.env, stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE, stdin=subprocess.DEVNULL,
-                                start_new_session=True)  # its own process group: a timeout stops what it started
+                                **procs.POPEN_OPTIONS)  # its own process group: a timeout stops what it started
     except OSError as exc:
         raise ServiceError(f"No se pudo ejecutar el comando: {exc}") from None
     try:
         stdout, stderr = proc.communicate(timeout=timeout)
     except BaseException as exc:  # timeout or Ctrl-C: nothing it started keeps running in the copy
-        _kill_group(proc.pid)
+        procs.kill_tree(proc.pid)
         try:
             proc.communicate(timeout=STOP_GRACE_SECONDS)
         except subprocess.TimeoutExpired:

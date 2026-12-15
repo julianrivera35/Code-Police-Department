@@ -11,7 +11,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from code_police import __version__, appserver, evidence, graph, offline, probe, service, sqlitedb
+from code_police import __version__, appserver, evidence, graph, offline, probe, procs, service, sqlitedb
 from code_police.brief import build_brief
 from code_police.checks import CHECKS, run_checks
 from code_police.doctor import as_json_dict, check_tools
@@ -276,6 +276,7 @@ def _cmd_sandbox(args: argparse.Namespace) -> int:
     labels = {"emptied": "Carpetas de contenido del usuario creadas vacías",
               "private": "Archivos privados que no se copiaron",
               "external_links": "Enlaces simbólicos hacia fuera del proyecto que no se copiaron",
+              "links_copied": "Enlaces simbólicos internos copiados como archivos (este sistema no permite crearlos)",
               "special": "Archivos especiales que no se copiaron",
               "not_copied": "Carpetas de compilación o dependencias que no se copiaron (si la app las necesita, "
                             "créalas en la copia con `prepare`)",
@@ -790,21 +791,17 @@ def build_parser() -> argparse.ArgumentParser:
 
 # Exit codes: 0 done · 1 unexpected error · 2 refused or invalid request · 3 the command run in the copy failed
 # (`prepare`) · 130 interrupted (Ctrl-C).
-# Commands that manage processes with POSIX tools (ps, lsof, process groups).
-_POSIX_ONLY = {"serve", "prepare", "stop", "http"}
 
 # Errors that mean "this cannot be done safely or as asked": a clear message, exit code 2.
-_EXPECTED_ERRORS = (ValueError, re.error, OSError, service.ServiceError, SandboxError, UnsafePathError,
-                    sqlitedb.DbError, InstallError, ShowError, subprocess.SubprocessError, sqlite3.Error)
+_EXPECTED_ERRORS = (ValueError, re.error, OSError, service.ServiceError, procs.ProcessToolError, SandboxError,
+                    UnsafePathError, sqlitedb.DbError, InstallError, ShowError, subprocess.SubprocessError,
+                    sqlite3.Error)
 
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     if getattr(args, "all", False) and getattr(args, "platform", None):
         print("Usa --all o --platform, no ambos.", file=sys.stderr)
-        return 2
-    if sys.platform == "win32" and args.command in _POSIX_ONLY:
-        print("Esta parte de Code Police todavía no funciona en Windows: necesita macOS o Linux.", file=sys.stderr)
         return 2
     try:
         return args.func(args)

@@ -13,7 +13,7 @@ from collections import Counter
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
-from code_police.paths import SKIP_DIRS, find_tool, iter_files, read_regular
+from code_police.paths import SKIP_DIRS, find_tool, is_link, iter_files, read_regular
 
 _SKIP = set(SKIP_DIRS) | {".git", ".hg", ".svn", "__pycache__", ".pytest_cache", ".mypy_cache", ".next",
                           ".nuxt", ".tox", "coverage", ".idea", ".vscode", ".claude", ".codex", ".agents",
@@ -151,7 +151,7 @@ def detect_frameworks(root: Path) -> set[str]:
     """
     root = root.resolve()
     found: set[str] = set()
-    folders = [root] + sorted(d for d in root.iterdir() if d.is_dir() and not d.is_symlink()
+    folders = [root] + sorted(d for d in root.iterdir() if d.is_dir() and not is_link(d)
                               and d.name not in _SKIP and not d.name.startswith("."))[:50]
     for folder in folders:
         py = _python_deps(folder)

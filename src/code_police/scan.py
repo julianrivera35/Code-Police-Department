@@ -173,7 +173,10 @@ def installed_python_packages(project: Path) -> dict[str, str]:
     venvs = {project / name for name in VENV_DIRS}
     venvs |= {d for d in project.iterdir() if d.is_dir() and is_virtualenv(d)}
     for venv in sorted(venvs):
-        for site in venv.glob("lib/python*/site-packages"):
+        # lib/python3.X/site-packages on macOS and Linux, Lib/site-packages on Windows
+        for site in [*venv.glob("lib/python*/site-packages"), venv / "Lib" / "site-packages"]:
+            if not site.is_dir():
+                continue
             for entry in site.iterdir():
                 match = _DIST_INFO.match(entry.name)
                 if match:

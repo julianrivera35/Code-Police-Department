@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from code_police import __version__
+from code_police.paths import is_link
 from code_police.platforms import Platform
 
 MARKER = ".code-police-install.json"
@@ -39,7 +40,7 @@ def _is_ours(path: Path) -> bool:
 
 
 def install_skill(platform: Platform, dest: Path, *, force: bool = False) -> Result:
-    if dest.is_symlink():
+    if is_link(dest):
         raise InstallError(f"{dest} es un enlace simbólico; no se modifica por seguridad.")
     existed = dest.exists()
     if existed and not _is_ours(dest) and not force:
@@ -69,7 +70,7 @@ def install_skill(platform: Platform, dest: Path, *, force: bool = False) -> Res
 
 
 def uninstall_skill(platform: Platform, dest: Path) -> Result:
-    if dest.is_symlink():
+    if is_link(dest):
         raise InstallError(f"{dest} es un enlace simbólico; no se borra por seguridad.")
     if not dest.exists():
         return Result(platform, dest, "absent")

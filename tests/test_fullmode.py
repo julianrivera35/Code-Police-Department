@@ -14,13 +14,11 @@ import textwrap
 from pathlib import Path
 
 import pytest
+from oscompat import symlink
 
 from code_police import netblock
 
 EXPECTED_NETWORK = netblock.STATUS_SYSTEM if netblock.available() else netblock.STATUS_PYTHON_ONLY
-
-# serve/prepare/stop use POSIX process tools (ps, lsof, process groups): not available on Windows yet.
-pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="level 2 needs macOS or Linux")
 
 SERVER = textwrap.dedent(
     """
@@ -141,7 +139,7 @@ def test_sandbox_is_outside_the_project_and_leaves_out_private_data(project, tmp
     (project / "clave.txt").write_text("-----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY-----\n")
     outside = tmp_path / "fuera"
     outside.mkdir()
-    (project / "enlace").symlink_to(outside)
+    symlink(project / "enlace", outside)
 
     out = cp(project, "sandbox").stdout
     sandbox = Path(paths(project)["sandbox"])
@@ -268,7 +266,7 @@ def test_virtualenvs_with_any_name_are_not_copied(project):
     venv = project / ".venv-3.12"
     (venv / "bin").mkdir(parents=True)
     (venv / "pyvenv.cfg").write_text("home = /usr/bin\n")
-    (venv / "bin" / "python").symlink_to(sys.executable)
+    symlink(venv / "bin" / "python", sys.executable)
     cp(project, "sandbox")
     sandbox = Path(paths(project)["sandbox"])
     assert not (sandbox / ".venv-3.12").exists()
@@ -542,7 +540,7 @@ def test_db_restore_fails_fast_when_the_app_holds_a_lock(project):
 
 def test_db_only_inside_the_sandbox(project):
     db = _sandbox_db(project)
-    db.symlink_to(project / "real.db")
+    symlink(db, project / "real.db")
     for bad in ("../../real.db", "/etc/hosts", "app.db"):
         assert cp(project, "db", "snapshot", bad, check=False).returncode == 2
 

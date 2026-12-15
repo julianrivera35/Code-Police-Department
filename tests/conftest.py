@@ -10,7 +10,9 @@ def private_run_home(tmp_path_factory, monkeypatch):
     """
     home = tmp_path_factory.mktemp("code-police-home")
     monkeypatch.setenv("CODE_POLICE_HOME", str(home))
-    monkeypatch.setenv("HOME", str(tmp_path_factory.mktemp("user-home")))
+    user_home = str(tmp_path_factory.mktemp("user-home"))
+    monkeypatch.setenv("HOME", user_home)
+    monkeypatch.setenv("USERPROFILE", user_home)  # what Path.home() reads on Windows
     _fake_offline_data()
     return home
 

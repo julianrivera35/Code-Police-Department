@@ -1,4 +1,6 @@
 
+from oscompat import shell_tool
+
 from code_police.graph import GRAPH_DIR, ensure_graph
 
 FAKE = """#!/bin/sh
@@ -13,8 +15,7 @@ def fake_graphify(tmp_path, monkeypatch, body=FAKE):
     bin_dir.mkdir()
     log.mkdir()
     tool = bin_dir / "graphify"
-    tool.write_text(body.format(log=log))
-    tool.chmod(0o755)
+    shell_tool(tool, body.format(log=log))
     monkeypatch.setenv("PATH", f"{bin_dir}:/usr/bin:/bin")
     return log
 

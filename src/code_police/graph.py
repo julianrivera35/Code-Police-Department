@@ -13,7 +13,7 @@ import os
 import subprocess
 from pathlib import Path
 
-from code_police.paths import create_exclusive, find_tool, git_env, real_subdir
+from code_police.paths import create_exclusive, find_tool, git_env, is_link, real_subdir
 from code_police.redact import safe_line
 
 GRAPH_DIR = "graphify-out"
@@ -41,7 +41,7 @@ def ensure_graph(project: Path) -> str:
     if tool is None:
         return "missing"
     folder = project / GRAPH_DIR
-    if folder.is_symlink() or (folder.exists() and real_subdir(project, GRAPH_DIR) is None):
+    if is_link(folder) or (folder.exists() and real_subdir(project, GRAPH_DIR) is None):
         return "failed"  # a symlinked graphify-out would make graphify write outside the project
     exists = (project / GRAPH_DIR / GRAPH_FILE).is_file()
     command = [tool, "update", str(project)] if exists else [tool, "extract", str(project), "--code-only"]

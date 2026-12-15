@@ -22,10 +22,20 @@ import os
 import re
 import shutil
 import stat
+import sys
 import time
 from pathlib import Path
 
-from code_police.paths import SKIP_DIRS, atomic_write, ensure_private_dir, is_virtualenv, read_regular, run_dir
+from code_police.paths import (
+    SKIP_DIRS,
+    atomic_write,
+    ensure_private_dir,
+    is_link,
+    is_link_info,
+    is_virtualenv,
+    read_regular,
+    run_dir,
+)
 
 SANDBOX = "sandbox"
 MANIFEST = ".code-police-sandbox.json"
@@ -118,7 +128,7 @@ def _escapes(link: Path, project: Path) -> bool:
 def _copy_tree(project: Path, dest: Path) -> dict[str, list[str]]:
     """Copy the project into ``dest`` (which must not exist). Returns what was left out."""
     left_out: dict[str, list[str]] = {"emptied": [], "private": [], "external_links": [], "special": [],
-                                      "not_copied": []}
+                                      "not_copied": [], "links_copied": []}
     # Symlinks inside the project are recreated in the copy pointing to the copy, never to the real project.
     links: list[tuple[str, str]] = []
 
@@ -139,7 +149,7 @@ def _copy_tree(project: Path, dest: Path) -> dict[str, list[str]]:
                 skipped.add(name)
                 if name not in _EXPECTED_SKIPS:
                     left_out["not_copied"].append(rel)
-            elif stat.S_ISLNK(info.st_mode):
+            elif is_link_info(info):  # a symlink, or a junction on Windows
                 skipped.add(name)
                 if _escapes(path, project):
                     left_out["external_links"].append(rel)
@@ -168,13 +178,49 @@ def _copy_tree(project: Path, dest: Path) -> dict[str, list[str]]:
     for rel in left_out["emptied"]:
         (dest / rel).mkdir(parents=True, exist_ok=True)
     for rel, target in links:
-        link = dest / rel
-        link.parent.mkdir(parents=True, exist_ok=True)
-        link.symlink_to(os.path.relpath(dest / target, link.parent))
+        if _recreate_link(dest / rel, dest / target):
+            left_out["links_copied"].append(rel)
     for name in LINKED_DIRS:
-        if (project / name).is_dir() and not (project / name).is_symlink():
-            (dest / name).symlink_to(project / name, target_is_directory=True)
+        if (project / name).is_dir() and not is_link(project / name) and not _link_dir(dest / name, project / name):
+            left_out["not_copied"].append(name)
     return left_out
+
+
+def _recreate_link(link: Path, target: Path) -> bool:
+    """A link inside the copy, pointing inside the copy. Where the system refuses links (Windows without the
+    symlink privilege), a copy of what it points to instead: returns True then."""
+    link.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        link.symlink_to(os.path.relpath(target, link.parent), target_is_directory=target.is_dir())
+        return False
+    except OSError:
+        pass
+    if target.is_dir() and not link.resolve().is_relative_to(target.resolve()):  # never a folder into itself
+        shutil.copytree(target, link, symlinks=True)
+        return True
+    if target.is_file():
+        shutil.copy2(target, link)
+        return True
+    return False  # it pointed to something left out of the copy: nothing to put there
+
+
+def _link_dir(link: Path, target: Path) -> bool:
+    """``link`` pointing to the real ``target`` folder (dependencies, shared on purpose). On Windows, a junction
+    when symlinks are not allowed: it needs no privilege, and ``shutil.rmtree`` removes it without touching
+    what it points to."""
+    try:
+        link.symlink_to(target, target_is_directory=True)
+        return True
+    except OSError:
+        if sys.platform != "win32":
+            return False
+    try:
+        import _winapi
+
+        _winapi.CreateJunction(str(target), str(link))
+        return True
+    except (ImportError, AttributeError, OSError):
+        return False
 
 
 def _validate_keep(old: Path, keep: list[str]) -> list[str]:
@@ -188,7 +234,7 @@ def _validate_keep(old: Path, keep: list[str]) -> list[str]:
         for part in parts:
             current = current / part
             try:
-                if stat.S_ISLNK(os.lstat(current).st_mode):
+                if is_link_info(os.lstat(current)):
                     raise SandboxError(f"No se puede conservar {rel!r}: pasa por un enlace simbólico.")
             except FileNotFoundError:
                 raise SandboxError(f"No se puede conservar {rel!r}: no existe en la copia aislada.") from None
@@ -217,9 +263,9 @@ def make_sandbox(project: Path, keep: list[str] | None = None, *, app_running: b
         for rel in keep_paths:
             src, dst = current / rel, new / rel
             dst.parent.mkdir(parents=True, exist_ok=True)
-            if dst.is_dir() and not dst.is_symlink():
+            if dst.is_dir() and not is_link(dst):
                 shutil.rmtree(dst)
-            elif dst.exists() or dst.is_symlink():
+            elif dst.exists() or is_link(dst):
                 dst.unlink()
             if src.is_dir():
                 shutil.copytree(src, dst, symlinks=True)

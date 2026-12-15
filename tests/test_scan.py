@@ -1,8 +1,8 @@
 import json
-import stat
 import sys
 
 import pytest
+from oscompat import shell_tool, symlink
 from samples import GITLEAKS, OSV, SEMGREP, TRIVY
 
 from code_police import cli
@@ -27,11 +27,8 @@ sys.exit({code})
 def make_tool(bin_dir, name, report, *, code=0, version="2.0.0"):
     log = bin_dir / f"{name}.args.json"
     path = bin_dir / name
-    path.write_text(
-        FAKE.format(python=sys.executable, name=name, version=version, log=str(log),
-                    report=json.dumps(report), code=code)
-    )
-    path.chmod(path.stat().st_mode | stat.S_IEXEC)
+    shell_tool(path, FAKE.format(python=sys.executable, name=name, version=version, log=str(log),
+                                 report=json.dumps(report), code=code))
     return log
 
 
@@ -123,7 +120,7 @@ def test_symlinked_output_dir_refused(env, tmp_path):
     _, project = env
     elsewhere = tmp_path / "elsewhere"
     elsewhere.mkdir()
-    (project / "code-police-out").symlink_to(elsewhere)
+    symlink(project / "code-police-out", elsewhere)
     with pytest.raises(RuntimeError):
         run_scan(project)
 

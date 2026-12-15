@@ -2,6 +2,7 @@ import json
 from pathlib import Path
 
 import pytest
+from oscompat import symlink
 
 from code_police import cli
 from code_police.installer import MARKER, InstallError, install_skill, uninstall_skill
@@ -75,7 +76,7 @@ def test_symlinked_destination_is_refused(tmp_path):
     target = tmp_path / "elsewhere"
     target.mkdir()
     link = tmp_path / "code-police"
-    link.symlink_to(target)
+    symlink(link, target, directory=True)
 
     with pytest.raises(InstallError):
         install_skill(get_platform("claude"), link, force=True)

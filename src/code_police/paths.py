@@ -21,6 +21,7 @@ import hashlib
 import os
 import stat
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
@@ -39,6 +40,37 @@ SKIP_DIRS = DEPENDENCY_DIRS | TOOL_DIRS | BUILD_DIRS
 
 class UnsafePathError(RuntimeError):
     pass
+
+
+# Windows has a second kind of link besides symlinks: junctions (mount points). Both are links, never followed.
+_LINK_TAGS = {getattr(stat, "IO_REPARSE_TAG_SYMLINK", -1), getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", -1)}
+
+
+def is_link_info(info: os.stat_result) -> bool:
+    """The ``lstat`` of a symlink or, on Windows, of a junction (other reparse points, such as OneDrive files,
+    are ordinary files and folders)."""
+    return stat.S_ISLNK(info.st_mode) or getattr(info, "st_reparse_tag", 0) in _LINK_TAGS
+
+
+def is_link(path: Path) -> bool:
+    try:
+        return is_link_info(os.lstat(path))
+    except OSError:
+        return False
+
+
+def fs_key(path: str | Path) -> str:
+    """A path as the file system compares it: case-insensitive on macOS and Windows, either slash on Windows."""
+    text = str(path)
+    if sys.platform == "win32":
+        return os.path.normcase(text)
+    return text.casefold() if sys.platform == "darwin" else text
+
+
+def is_inside(path: Path, root: Path) -> bool:
+    """``path`` is ``root`` or below it, compared as the file system does."""
+    key, base = fs_key(path), fs_key(root).rstrip("/\\")
+    return key == base or key.startswith(base + os.sep) or key.startswith(base + "/")
 
 
 def project_root(start: Path | None = None) -> Path:
@@ -64,7 +96,7 @@ def ensure_private_dir(path: Path) -> Path:
     """Create ``path`` (mode 0700) or check that it is a real directory we own."""
     path.mkdir(parents=True, exist_ok=True, mode=0o700)
     info = os.lstat(path)
-    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+    if is_link_info(info) or not stat.S_ISDIR(info.st_mode):
         raise UnsafePathError(f"{path} no es una carpeta real (¿un enlace simbólico?); no se usa.")
     if hasattr(os, "getuid") and info.st_uid != os.getuid():
         raise UnsafePathError(f"{path} pertenece a otro usuario; no se usa.")
@@ -72,9 +104,12 @@ def ensure_private_dir(path: Path) -> Path:
 
 
 def cache_home() -> Path:
-    """Code Police's own private folder (run folders, offline scanner data)."""
-    return ensure_private_dir(Path(os.environ.get("CODE_POLICE_HOME") or Path.home() / ".cache" / "code-police")
-                              .expanduser())
+    """Code Police's own private folder (run folders, offline scanner data): ``~/.cache/code-police``, on Windows
+    ``%LOCALAPPDATA%\\code-police``, or ``$CODE_POLICE_HOME``."""
+    default = Path.home() / ".cache" / "code-police"
+    if sys.platform == "win32" and os.environ.get("LOCALAPPDATA"):
+        default = Path(os.environ["LOCALAPPDATA"]) / "code-police"
+    return ensure_private_dir(Path(os.environ.get("CODE_POLICE_HOME") or default).expanduser())
 
 
 def run_dir(project: Path) -> Path:
@@ -119,23 +154,40 @@ def find_tool(command: str, project: Path | None = None) -> str | None:
         if not entry or not os.path.isabs(entry):
             continue
         folder = Path(entry).resolve()
-        if any(folder.is_relative_to(root) for root in roots):
+        if any(is_inside(folder, root) for root in roots):
             continue
-        candidate = folder / command
+        found = _executable(folder, command)
+        if found:
+            return found
+    return None
+
+
+def _executable(folder: Path, command: str) -> str | None:
+    """``folder/command`` if it is a program this system runs directly.
+
+    On Windows only ``.exe`` and ``.com``: a ``.bat`` or ``.cmd`` runs through ``cmd.exe``, which reads its own
+    meaning into the arguments (project paths, file names), so it is never used as a tool.
+    """
+    names = [command + ext for ext in (".exe", ".com")] if sys.platform == "win32" else [command]
+    for name in names:
+        candidate = folder / name
         if candidate.is_file() and os.access(candidate, os.X_OK):
             return str(candidate)
     return None
 
 
-_SYSTEM_DIRS = ("/usr/bin", "/bin", "/usr/sbin", "/sbin")
+def _system_dirs() -> tuple[Path, ...]:
+    if sys.platform == "win32":
+        return (Path(os.environ.get("SYSTEMROOT") or r"C:\Windows") / "System32",)
+    return tuple(Path(d) for d in ("/usr/bin", "/bin", "/usr/sbin", "/sbin"))
 
 
 def system_tool(command: str) -> str | None:
-    """A base system tool (ps, lsof) from the system folders only, never from PATH."""
-    for folder in _SYSTEM_DIRS:
-        candidate = Path(folder) / command
-        if candidate.is_file() and os.access(candidate, os.X_OK):
-            return str(candidate)
+    """A base system tool (ps, lsof; netstat on Windows) from the system folders only, never from PATH."""
+    for folder in _system_dirs():
+        found = _executable(folder, command)
+        if found:
+            return found
     return None
 
 
@@ -198,7 +250,7 @@ def iter_files(root: Path, skip: frozenset[str] | set[str] = SKIP_DIRS, *, max_f
     for dirpath, dirnames, filenames in os.walk(root):  # does not descend into symlinked folders
         here = Path(dirpath)
         dirnames[:] = sorted(d for d in dirnames if d not in skip and (not d.startswith(".") or d in CI_DIRS)
-                             and not is_virtualenv(here / d))
+                             and not is_virtualenv(here / d) and not is_link(here / d))
         for name in sorted(filenames):
             count += 1
             if max_files is not None and count > max_files:
@@ -215,7 +267,7 @@ def real_subdir(base: Path, *parts: str) -> Path | None:
             info = os.lstat(path)
         except OSError:
             return None
-        if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+        if is_link_info(info) or not stat.S_ISDIR(info.st_mode):
             return None
     return path
 
@@ -224,7 +276,7 @@ def out_dir(project: Path) -> Path:
     """``<project>/code-police-out``: a real, git-ignored directory that is not tracked by git."""
     project = project.resolve()
     path = project / OUT_DIR
-    if path.is_symlink():
+    if is_link(path):
         raise UnsafePathError(f"{path} es un enlace simbólico; no se usa por seguridad.")
     if _tracked_by_git(project, OUT_DIR):
         raise UnsafePathError(
@@ -240,7 +292,7 @@ def atomic_write(path: Path, data: str | bytes, mode: int = 0o600) -> Path:
     """Write ``data`` to ``path`` atomically, never following a symlink at ``path``."""
     parent = path.parent
     info = os.lstat(parent)
-    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+    if is_link_info(info) or not stat.S_ISDIR(info.st_mode):
         raise UnsafePathError(f"{parent} no es una carpeta real; no se escribe en ella.")
     payload = data.encode("utf-8") if isinstance(data, str) else data
     fd, tmp = tempfile.mkstemp(prefix=".tmp-", dir=parent)

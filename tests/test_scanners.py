@@ -1,6 +1,7 @@
 import copy
 from pathlib import Path
 
+from oscompat import symlink
 from samples import GITLEAKS, OSV, SEMGREP, TRIVY
 
 from code_police.scanners import SCANNERS
@@ -175,6 +176,6 @@ def test_manifest_behind_a_symlink_is_not_read(tmp_path):
     from code_police.scanners import _manifest_names
 
     (tmp_path / "real.txt").write_text("Flask==2.0\n")
-    (tmp_path / "requirements.txt").symlink_to(tmp_path / "real.txt")
+    symlink(tmp_path / "requirements.txt", tmp_path / "real.txt")
     assert _manifest_names(tmp_path, "requirements.txt") is None
     assert _manifest_names(tmp_path, "real.txt") == "flask==2-0\n"

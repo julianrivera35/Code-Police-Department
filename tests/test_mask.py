@@ -1,3 +1,5 @@
+from oscompat import symlink
+
 from code_police import cli
 from code_police.mask import mask_text
 
@@ -81,7 +83,7 @@ def test_mask_refuses_symlinks(tmp_path):
     real = tmp_path / "real.env"
     real.write_text("A=1\n")
     link = tmp_path / ".env"
-    link.symlink_to(real)
+    symlink(link, real)
     assert cli.main(["mask", str(link)]) == 2
 
 

@@ -1,6 +1,7 @@
 import json
 import os
-import stat
+
+from oscompat import shell_tool
 
 from code_police import cli, doctor
 from code_police.doctor import Tool, check_tools
@@ -8,9 +9,7 @@ from code_police.doctor import Tool, check_tools
 
 def _fake_tool(directory, name, output):
     path = directory / name
-    path.write_text(f"#!/bin/sh\necho '{output}'\n")
-    path.chmod(path.stat().st_mode | stat.S_IEXEC)
-    return path
+    return shell_tool(path, f"#!/bin/sh\necho '{output}'\n")
 
 
 def test_check_tools_reports_found_and_missing(tmp_path, monkeypatch):
@@ -52,8 +51,7 @@ def test_find_tool_also_looks_in_the_user_tool_folder(tmp_path, monkeypatch):
     home = tmp_path / "home"
     tool = home / ".local" / "bin" / "graphify"
     tool.parent.mkdir(parents=True)
-    tool.write_text("#!/bin/sh\n")
-    tool.chmod(0o755)
+    shell_tool(tool, "#!/bin/sh\n")
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("PATH", "/usr/bin:/bin")
     assert find_tool("graphify") == str(tool.resolve())
