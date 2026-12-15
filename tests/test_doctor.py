@@ -40,6 +40,7 @@ def test_doctor_text_lists_install_hints(tmp_path, monkeypatch, capsys):
     out = capsys.readouterr().out
     for tool in doctor.TOOLS:
         assert tool.name in out
+        assert tool.credit and tool.credit in out  # author, license and link of every tool Code Police uses
     assert "Ninguna es obligatoria" in out
 
 
@@ -51,6 +52,7 @@ def test_find_tool_also_looks_in_the_user_tool_folder(tmp_path, monkeypatch):
     tool.parent.mkdir(parents=True)
     tool = fake_tool(tool, "")
     monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))  # the home folder on Windows
     monkeypatch.setenv("PATH", system_path())
     assert find_tool("graphify") == str(tool.resolve())
     assert find_tool("graphify", project=home) is None  # never a tool inside the reviewed project

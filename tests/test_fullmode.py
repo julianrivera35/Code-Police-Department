@@ -409,8 +409,11 @@ def test_setup_commands_cannot_use_unix_sockets_outside_the_run(project):
     assert any(line.startswith("socket bloqueado") for line in out["output_tail"]), out
 
 
-PIPE_PROBE = textwrap.dedent(r"""
-    for target in ("\\.\pipe\docker_engine", "\\no-existe.invalid\c$\x"):
+PIPE_PROBE = textwrap.dedent("""
+    sep = chr(92)  # a backslash, without escapes that could be read twice
+    pipe = sep * 2 + "." + sep + "pipe" + sep + "docker_engine"
+    share = sep * 2 + "no-existe.invalid" + sep + "c$" + sep + "x"
+    for target in (pipe, share):
         try:
             open(target).close()
             print("sin bloquear", target)

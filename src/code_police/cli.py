@@ -113,6 +113,8 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
             print(f"✗ {s.name}: no encontrado")
             print(f"    Para qué sirve: {s.purpose}")
             print(f"    Instalar: {s.install}")
+        if s.credit:
+            print(f"    De: {s.credit}")
     missing = [s for s in statuses if not s.found]
     if missing:
         print(
@@ -121,6 +123,7 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         )
     else:
         print("\nTodo listo.")
+    print("Code Police no incluye estas herramientas: usa las que tengas instaladas, cada una con su licencia.")
     return 0
 
 
@@ -542,6 +545,9 @@ def _cmd_update(args: argparse.Namespace) -> int:
     for tool, result in offline.update(project_root()).items():
         print(f"  {tool}: {result}")
     print(f"Guardados en {offline.data_dir()}. Desde ahora los escaneos funcionan sin red.")
+    print("Licencias: las reglas de Semgrep son de Semgrep, Inc. (Semgrep Rules License v1.0: uso interno, no se "
+          "redistribuyen; https://semgrep.dev/legal/rules-license). Los avisos de vulnerabilidades vienen de "
+          "OSV.dev (https://osv.dev), cada fuente con su licencia.")
     return 0
 
 

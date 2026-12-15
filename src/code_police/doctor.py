@@ -25,11 +25,13 @@ class Tool:
     install_macos: str
     install_other: str
     version_args: tuple[str, ...] = ("--version",)
+    credit: str = ""  # author, license and project page: credit to the people who make the tool
 
 
 TOOLS: tuple[Tool, ...] = (
     Tool(
         name="ripgrep",
+        credit="Andrew Gallant · MIT o Unlicense · https://github.com/BurntSushi/ripgrep",
         command="rg",
         purpose="Opcional: hace más fiable `code-police graph callers` (graphify lo usa para comprobar llamadas)",
         modes=("rapido", "completo"),
@@ -38,6 +40,7 @@ TOOLS: tuple[Tool, ...] = (
     ),
     Tool(
         name="graphify",
+        credit="Graphify Labs · Apache-2.0 · https://github.com/Graphify-Labs/graphify",
         command="graphify",
         purpose="Mapa del código para proyectos grandes (entradas, datos, impacto de cambios)",
         modes=("rapido", "completo", "tests"),
@@ -46,6 +49,7 @@ TOOLS: tuple[Tool, ...] = (
     ),
     Tool(
         name="Semgrep",
+        credit="Semgrep, Inc. · LGPL-2.1 (sus reglas: Semgrep Rules License) · https://github.com/semgrep/semgrep",
         command="semgrep",
         purpose="Patrones peligrosos en el código (inyecciones, XSS, criptografía débil...)",
         modes=("rapido", "completo"),
@@ -54,6 +58,7 @@ TOOLS: tuple[Tool, ...] = (
     ),
     Tool(
         name="Gitleaks",
+        credit="Zachary Rice · MIT · https://github.com/gitleaks/gitleaks",
         command="gitleaks",
         purpose="Contraseñas y claves en el código y en el historial de git",
         modes=("rapido", "completo"),
@@ -63,6 +68,7 @@ TOOLS: tuple[Tool, ...] = (
     ),
     Tool(
         name="OSV-Scanner",
+        credit="Google · Apache-2.0 · https://github.com/google/osv-scanner",
         command="osv-scanner",
         purpose="Librerías con vulnerabilidades conocidas",
         modes=("rapido", "completo"),
@@ -71,6 +77,7 @@ TOOLS: tuple[Tool, ...] = (
     ),
     Tool(
         name="Trivy",
+        credit="Aqua Security · Apache-2.0 · https://github.com/aquasecurity/trivy",
         command="trivy",
         purpose="Docker, infraestructura y configuración insegura",
         modes=("rapido", "completo"),
@@ -79,6 +86,7 @@ TOOLS: tuple[Tool, ...] = (
     ),
     Tool(
         name="Docker",
+        credit="Docker, Inc. · https://www.docker.com",
         command="docker",
         purpose="Entorno aislado para el nivel 3 (todavía no se usa: no hace falta instalarlo)",
         modes=("completo",),
@@ -87,6 +95,7 @@ TOOLS: tuple[Tool, ...] = (
     ),
     Tool(
         name="Nuclei",
+        credit="ProjectDiscovery · MIT · https://github.com/projectdiscovery/nuclei",
         command="nuclei",
         purpose="Pruebas ya escritas contra la app corriendo (todavía no se usa: no hace falta instalarlo)",
         modes=("completo",),
@@ -109,6 +118,7 @@ class ToolStatus:
     purpose: str
     modes: tuple[str, ...]
     install: str
+    credit: str = ""
 
 
 def tool_version(path: str, args: tuple[str, ...]) -> str | None:
@@ -137,6 +147,7 @@ def check_tools(tools: tuple[Tool, ...] = TOOLS) -> list[ToolStatus]:
                 purpose=tool.purpose,
                 modes=tool.modes,
                 install=install,
+                credit=tool.credit,
             )
         )
     return statuses

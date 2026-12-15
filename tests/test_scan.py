@@ -1,4 +1,5 @@
 import json
+from pathlib import Path
 
 import pytest
 from oscompat import fake_tool, symlink
@@ -132,7 +133,7 @@ def test_cli_scan_json_is_compact(env, capsys):
     assert len(data["findings"]) == 1
     assert data["not_shown"] == 3  # 5 findings, two of them the same secret
     assert data["tools"]["Gitleaks"] == {"status": "missing", "findings": 0}
-    assert data["findings_file"].endswith("code-police-out/findings.json")
+    assert Path(data["findings_file"]).parts[-2:] == ("code-police-out", "findings.json")
 
 
 def test_cli_scan_text_and_errors(env, capsys):

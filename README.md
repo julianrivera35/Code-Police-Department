@@ -45,11 +45,11 @@ Revisa, entre otras cosas:
 
   | Herramienta | Para qué | macOS |
   |---|---|---|
-  | Semgrep | patrones peligrosos en el código | `brew install semgrep` |
-  | Gitleaks | secretos en el código y en el historial de git | `brew install gitleaks` |
-  | OSV-Scanner | dependencias vulnerables | `brew install osv-scanner` |
-  | Trivy | configuración insegura (Docker, infraestructura) | `brew install trivy` |
-  | graphify (opcional) | mapa del código, útil en proyectos grandes | `uv tool install graphifyy` |
+  | [Semgrep](https://github.com/semgrep/semgrep) | patrones peligrosos en el código | `brew install semgrep` |
+  | [Gitleaks](https://github.com/gitleaks/gitleaks) | secretos en el código y en el historial de git | `brew install gitleaks` |
+  | [OSV-Scanner](https://github.com/google/osv-scanner) | dependencias vulnerables | `brew install osv-scanner` |
+  | [Trivy](https://github.com/aquasecurity/trivy) | configuración insegura (Docker, infraestructura) | `brew install trivy` |
+  | [graphify](https://github.com/Graphify-Labs/graphify) (opcional) | mapa del código, útil en proyectos grandes | `uv tool install graphifyy` |
 
   `code-police doctor` te dice cuáles faltan y cómo instalarlos en tu sistema.
 
@@ -177,6 +177,31 @@ python3 -m venv .venv
 ```
 
 Code Police no tiene dependencias en tiempo de ejecución: solo usa la biblioteca estándar de Python.
+
+## Herramientas de terceros y créditos
+
+Code Police se apoya en el trabajo de otros proyectos. **No los incluye ni los redistribuye**: usa los que tengas instalados, y cada uno conserva su licencia. `code-police doctor` muestra el autor, la licencia y el enlace de cada uno.
+
+| Herramienta | Autor | Licencia | Para qué la usa Code Police |
+|---|---|---|---|
+| [Semgrep](https://github.com/semgrep/semgrep) | Semgrep, Inc. | LGPL-2.1 | patrones peligrosos en el código |
+| [Gitleaks](https://github.com/gitleaks/gitleaks) | Zachary Rice | MIT | secretos en el código y en el historial de git |
+| [OSV-Scanner](https://github.com/google/osv-scanner) | Google | Apache-2.0 | dependencias con vulnerabilidades conocidas |
+| [Trivy](https://github.com/aquasecurity/trivy) | Aqua Security | Apache-2.0 | configuración insegura (Docker, infraestructura) |
+| [graphify](https://github.com/Graphify-Labs/graphify) | Graphify Labs | Apache-2.0 | mapa del código en proyectos grandes (opcional) |
+| [ripgrep](https://github.com/BurntSushi/ripgrep) | Andrew Gallant | MIT o Unlicense | lo usa graphify para comprobar llamadas (opcional) |
+
+**Datos que descarga `code-police update`** (a tu computador, con tu permiso):
+
+- **Reglas de Semgrep** (`p/default`, del [Semgrep Registry](https://semgrep.dev/registry)). Tienen su propia licencia, la [Semgrep Rules License v1.0](https://semgrep.dev/legal/rules-license): permite usarlas para fines internos, pero no redistribuirlas ni ofrecerlas a otros como servicio. Code Police no las incluye ni las comparte: cada persona las descarga y las usa en su propio computador.
+- **Base de vulnerabilidades de [OSV.dev](https://osv.dev)** (Google). Reúne avisos de varias fuentes, cada una con su licencia.
+
+Trivy usa sus comprobaciones integradas ([trivy-checks](https://github.com/aquasecurity/trivy-checks), de Aqua Security, licencia MIT).
+
+**Referencias de las revisiones:**
+- el [OWASP Top 10](https://owasp.org/Top10/) (OWASP Foundation, CC BY-SA 4.0);
+- [CWE](https://cwe.mitre.org) (MITRE);
+- el Anexo A de ISO/IEC 27001:2022. De esta norma, Code Police solo cita los números de control, no su texto.
 
 ## Licencia
 

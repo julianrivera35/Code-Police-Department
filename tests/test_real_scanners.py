@@ -50,7 +50,9 @@ def test_real_scanners_find_what_they_should(tmp_path, monkeypatch, capsys):
     monkeypatch.chdir(project)
     shutil.rmtree(offline.data_dir())  # the fake data the other tests use
     assert cli.main(["update"]) == 0
-    print(capsys.readouterr().out)
+    downloaded = capsys.readouterr().out
+    with capsys.disabled():  # shown in the CI log, kept out of the scan's output
+        print(downloaded)
 
     assert cli.main(["scan", "--json", "--limit", "200"]) == 0
     data = json.loads(capsys.readouterr().out)
