@@ -57,7 +57,7 @@ Revisa, entre otras cosas:
 |---|---|
 | macOS | todo, con el bloqueo de red completo |
 | Linux | todo; el bloqueo de red cubre solo el código Python de la app |
-| Windows | todo; el bloqueo de red cubre solo el código Python de la app. Los escáneres deben ser programas `.exe` (los instaladores oficiales, `winget` o `scoop` los dejan así) |
+| Windows | todo; el bloqueo de red cubre solo el código Python de la app. Los escáneres deben ser programas `.exe` (los instaladores oficiales, `winget` o `scoop` los dejan así). Las pruebas automáticas corren en Windows, pero los escáneres reales todavía no se han probado ahí |
 
 ## Instalación
 
