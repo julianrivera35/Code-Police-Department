@@ -31,7 +31,7 @@ Revisa, entre otras cosas:
 
 - **Solo este computador.** Las pruebas van únicamente a la app que Code Police arrancó, en `127.0.0.1` y en su propio puerto. Cualquier dominio, IP externa o redirección hacia fuera se rechaza.
 - **Copia aislada.** La app se prueba desde una copia del proyecto guardada fuera de él. La copia no lleva tu `.env`, tus llaves, tus bases de datos ni los archivos subidos por usuarios. Tu proyecto real no se toca.
-- **Bloqueo de red.** En macOS, la app, sus comandos de preparación y los escáneres corren dentro de un bloqueo de red del sistema: no pueden conectarse fuera de tu computador. En Linux y Windows, el bloqueo cubre solo el código Python de la app.
+- **Bloqueo de red.** La app y sus comandos de preparación no pueden conectarse fuera de tu computador. Dentro de él, solo llegan a su propio puerto: no a tu base de datos real, a un proxy o túnel local, ni a Docker. Otro servicio local, como una base de datos de prueba, solo con tu permiso (`--allow-port`). Los escáneres no tienen ninguna red. En macOS el bloqueo es del sistema y cubre todo; en Linux y Windows cubre el código Python de la app.
 - **Secretos ocultos.** El agente lee tu proyecto con comandos que ocultan contraseñas, tokens y llaves, así que esos valores no terminan en la conversación ni en el reporte.
 - **Nada sin tu permiso.** No cambia tu código hasta que veas el reporte y apruebes cada corrección. También te pregunta antes de usar internet, de probar por módulos o de hacer cualquier otra cosa delicada.
 

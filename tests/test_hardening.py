@@ -5,7 +5,7 @@ import subprocess
 import sys
 
 import pytest
-from oscompat import shell_tool, symlink
+from oscompat import fake_tool, path_with, symlink
 
 from code_police import cli
 from code_police.paths import _tracked_by_git, find_tool, real_subdir, run_git
@@ -36,8 +36,8 @@ def test_tools_inside_the_repository_are_never_used_even_from_a_subfolder(tmp_pa
     planted = repo / "node_modules" / ".bin"
     planted.mkdir(parents=True)
     tool = planted / "gitleaks"
-    shell_tool(tool, "#!/bin/sh\ntouch pwned\n")
-    monkeypatch.setenv("PATH", f"{planted}:/usr/bin:/bin")
+    fake_tool(tool, "open('pwned', 'w').close()\n")
+    monkeypatch.setenv("PATH", path_with(planted))
     monkeypatch.chdir(repo / "src")
     assert find_tool("gitleaks", repo / "src") is None
 
@@ -66,8 +66,8 @@ def test_symlinked_graph_folder_is_refused(tmp_path, monkeypatch):
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     fake = bin_dir / "graphify"
-    shell_tool(fake, "#!/bin/sh\nexit 0\n")
-    monkeypatch.setenv("PATH", f"{bin_dir}:/usr/bin:/bin")
+    fake_tool(fake, "")
+    monkeypatch.setenv("PATH", path_with(bin_dir))
     assert ensure_graph(project) == "failed"
     assert not any(outside.iterdir())
 
@@ -291,3 +291,32 @@ def test_copy_without_symlink_permission_never_touches_the_project_dependencies(
         assert "node_modules" in manifest(copy)["not_copied"]  # the agent installs them in the copy
     make_sandbox(project)  # rebuilding deletes the old copy, junction included, never what it points to
     assert (project / "node_modules" / "lib" / "index.js").read_text() == "module.exports = 1\n"
+
+
+def test_system_block_profile_allows_only_the_test_ports_and_run_folder(tmp_path):
+    from code_police import netblock
+
+    text = netblock.profile([5000, 54322, 5000], tmp_path / 'run "x"')
+    assert '(remote ip "localhost:5000")' in text and '(remote ip "localhost:54322")' in text
+    assert "localhost:*" not in text and text.count("localhost:5000") == 1
+    assert '\\"x\\"' in text  # a quote in the folder name cannot end the string early
+    assert "allow network-outbound" not in netblock.profile()  # the scanners: nothing at all
+
+
+def test_evidence_left_unmasked_by_an_interrupted_request_is_masked_later(tmp_path):
+    import json as json_module
+
+    from code_police import evidence
+
+    folder = tmp_path / "code-police-out" / "evidence"
+    folder.mkdir(parents=True)
+    raw = {"request": {"headers": {"Cookie": "session=abc123secret", "X-CSRF-Token": "tok-999"},
+                       "body": "password=Hunter2"},
+           "response": {"status": 200, "headers": {"Set-Cookie": "session=new456secret; HttpOnly"}, "body": "ok",
+                        "set_cookies": ["session=new456secret; HttpOnly"]}}
+    (folder / "0001-H1.json").write_text(json_module.dumps(raw, indent=2))  # as `http` writes it, before masking
+    assert evidence.harden_pending(tmp_path) == 1
+    text = (folder / "0001-H1.json").read_text()
+    for secret in ("abc123secret", "tok-999", "Hunter2", "new456secret"):
+        assert secret not in text
+    assert evidence.harden_pending(tmp_path) == 0  # already masked: left alone

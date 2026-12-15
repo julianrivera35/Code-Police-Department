@@ -28,7 +28,7 @@ Security review for the project in the current directory: find risks and vulnera
 
    **Severity**: rate every finding with `references/severity.md` (a fixed table of common cases), so the same problem gets the same severity in every review.
 
-6. **Stop and ask** the user before: running `code-police update` (the only step that uses the internet); reviewing by modules (which ones first); applying any fix; adding a dependency or installing a test runner; changing the app so it can be imported or started; modifying or deleting existing records, even in the copy (records the test itself created, and per-test temporary databases, are not existing records); `--allow-network` or `--allow-all-interfaces`; starting a non-Python app where `serve` would say *sin bloqueo* or *bloqueo parcial*. Each mode file says where its plan stops.
+6. **Stop and ask** the user before: running `code-police update` (the only step that uses the internet); reviewing by modules (which ones first); applying any fix; adding a dependency or installing a test runner; changing the app so it can be imported or started; modifying or deleting existing records, even in the copy (records the test itself created, and per-test temporary databases, are not existing records); `--allow-network`, `--allow-port` or `--allow-all-interfaces`; starting a non-Python app where `serve` would say *sin bloqueo* or *bloqueo parcial*. Each mode file says where its plan stops.
 
 ## Modes
 

@@ -263,7 +263,7 @@ def test_lockdown_blocks_everything_but_loopback():
     assert proc.returncode == 0, proc.stderr
     results = json.loads(proc.stdout.strip().splitlines()[-1])
     if not hasattr(socket, "AF_UNIX"):
-        results["unix_socket"] = "allowed"  # nothing to try on this system
+        results["unix_socket"] = "blocked"  # nothing to try on this system
     assert results == {
         "locked": True,
         "own_service": "allowed",
@@ -274,7 +274,7 @@ def test_lockdown_blocks_everything_but_loopback():
         "urllib_direct": "blocked",
         "udp_remote": "blocked",
         "connect_by_name_localhost": "blocked",
-        "unix_socket": "allowed",
+        "unix_socket": "blocked",  # the Docker daemon's socket would be a way out
         "child_process": "blocked",
         "os_system": "blocked",
         "reverse_dns": "blocked",

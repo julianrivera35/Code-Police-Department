@@ -13,14 +13,16 @@ import os
 import subprocess
 from pathlib import Path
 
-from code_police.paths import create_exclusive, find_tool, git_env, is_link, real_subdir
+from code_police.paths import WINDOWS_SYSTEM_ENV, create_exclusive, find_tool, git_env, is_link, real_subdir
 from code_police.redact import safe_line
 
 GRAPH_DIR = "graphify-out"
 GRAPH_FILE = "graph.json"
 BUILD_TIMEOUT = 600
 # Only what graphify needs to run: no API keys, so no AI backend can be picked up.
-_KEPT_ENV = ("PATH", "HOME", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR")
+# graphify's own folders (HOME, and on Windows USERPROFILE and the AppData ones) and what any program needs.
+_KEPT_ENV = ("PATH", "HOME", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR", *WINDOWS_SYSTEM_ENV, "USERPROFILE", "APPDATA",
+             "LOCALAPPDATA", "TEMP", "TMP")
 
 
 def _env() -> dict[str, str]:

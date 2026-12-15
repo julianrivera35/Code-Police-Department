@@ -23,7 +23,7 @@ import stat
 import time
 from pathlib import Path
 
-from code_police.paths import OUT_DIR, atomic_write, ensure_private_dir, read_regular
+from code_police.paths import OUT_DIR, atomic_write, ensure_private_dir, is_link, read_regular, real_subdir
 from code_police.redact import fingerprint, is_secret_field, mask_body, mask_cookie_for_display, mask_cookie_list
 
 EVIDENCE_DIR = "evidence"
@@ -74,8 +74,27 @@ def harden(project: Path, rel_path: str) -> None:
     atomic_write(path, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
 
 
+def harden_pending(project: Path) -> int:
+    """Mask evidence that an interrupted `http` left as it was written: `http` writes each file and masks it
+    right away, so a file can only stay unmasked if the command stopped in between. Returns how many."""
+    folder = real_subdir(project.resolve(), OUT_DIR, EVIDENCE_DIR)
+    if folder is None:
+        return 0
+    fixed = 0
+    for path in sorted(folder.glob("*.json")):
+        if is_link(path) or b'"masked": true' in (read_regular(path, 64, tail=True) or b""):
+            continue  # masked files end with the mark
+        try:
+            harden(project, path.relative_to(project.resolve()).as_posix())
+            fixed += 1
+        except ValueError:
+            continue  # not a whole JSON document: nothing can be read from it either
+    return fixed
+
+
 def archive(project: Path) -> Path | None:
     """Move the current evidence to a new ``archive-…`` folder (e.g. after a wrong round)."""
+    harden_pending(project)
     folder = evidence_dir(project)
     current = sorted(p for p in folder.glob("*.json") if p.is_file() and not p.is_symlink())
     if not current:

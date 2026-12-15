@@ -29,11 +29,12 @@ import time
 from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 
-from code_police import netblock, procs
+from code_police import netblock, netguard, procs
 from code_police.guard import LocalOnlyError, check_address, free_local_port
 from code_police.paths import (
     OUT_DIR,
     VENV_DIRS,
+    WINDOWS_SYSTEM_ENV,
     atomic_write,
     ensure_private_dir,
     is_virtualenv,
@@ -53,11 +54,7 @@ START_POLL_SECONDS = 0.3
 STOP_GRACE_SECONDS = 3.0
 
 # Variables the app inherits from the agent's shell; everything else must be passed explicitly.
-# The Windows ones are what any program needs to start there (system folders, shell, executable extensions).
-_INHERITED = ("PATH", "LANG", "LANGUAGE", "TZ", "TERM", "SHELL", "USER", "LOGNAME",
-              "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "COMSPEC", "PATHEXT", "PROGRAMFILES", "PROGRAMFILES(X86)",
-              "PROGRAMW6432", "COMMONPROGRAMFILES", "PROGRAMDATA", "PROCESSOR_ARCHITECTURE",
-              "NUMBER_OF_PROCESSORS", "OS", "USERNAME")
+_INHERITED = ("PATH", "LANG", "LANGUAGE", "TZ", "TERM", "SHELL", "USER", "LOGNAME", *WINDOWS_SYSTEM_ENV)
 
 
 class ServiceError(RuntimeError):
@@ -77,6 +74,7 @@ class ServiceState:
     listeners: list[str] = field(default_factory=list)
     exposure_allowed: bool = False
     network: str = ""
+    allowed_ports: list[int] = field(default_factory=list)  # local services the user approved (--allow-port)
 
     def save(self, base: Path) -> None:
         atomic_write(base / STATE_FILE, json.dumps(asdict(self), indent=2) + "\n")
@@ -139,7 +137,7 @@ def is_running(project: Path) -> bool:
 
 
 def _child_env(base: Path, extra: dict[str, str], inherit: list[str], port: str, run_id: str,
-               allow_network: bool = False) -> dict[str, str]:
+               allow_network: bool = False, ports: list[int] | None = None) -> dict[str, str]:
     home = ensure_private_dir(base / "home")
     tmp = ensure_private_dir(base / "tmp")
     env = {k: os.environ[k] for k in _INHERITED if k in os.environ}
@@ -154,11 +152,8 @@ def _child_env(base: Path, extra: dict[str, str], inherit: list[str], port: str,
         **_DEBUG_OFF,  # set before the app starts, so a .flaskenv in the copy cannot turn the debugger on
     })
     env.update(extra)
-    if not allow_network:
-        guard, mark = _netguard(base, run_id)
-        mark.unlink(missing_ok=True)
-        env["PYTHONPATH"] = os.pathsep.join(p for p in (str(guard), extra.get("PYTHONPATH", "")) if p)
-        env[NETGUARD_MARK_VAR] = str(mark)
+    if not allow_network:  # after --env, so no --env value can loosen the guard
+        env.update(netguard.environment(base, run_id, ports or [int(port)], extra.get("PYTHONPATH", "")))
     return env
 
 
@@ -177,83 +172,6 @@ _DEBUG_OFF = {"FLASK_DEBUG": "0"}
 _DEBUG_FLAGS = {"--debug", "--debugger", "--inspect", "--inspect-brk"}
 _FALSE_VALUES = {"", "0", "false", "no", "off"}
 _DEBUGGER_ACTIVE = "Debugger is active"
-
-
-# Network guard for Python apps: a sitecustomize.py placed first on PYTHONPATH installs an audit hook
-# (which cannot be removed) that refuses every connection and name lookup outside this machine. It runs in
-# the app, its seed and migrations, and any Python process they start. It cannot see non-Python apps.
-NETGUARD_DIR = "netguard"
-NETGUARD_MARK_VAR = "CODE_POLICE_NETGUARD_MARK"
-NETGUARD_LOG_PREFIX = "code-police: bloqueada"
-NETGUARD_SOURCE = '''"""Installed by Code Police: no connection or name lookup may leave this machine."""
-import ipaddress
-import os
-import sys
-
-_LOCAL_NAMES = {"localhost", "localhost.localdomain", "ip6-localhost", "ip6-loopback"}
-
-
-def _local(host):
-    if host is None:
-        return True
-    if isinstance(host, (bytes, bytearray)):
-        host = bytes(host).decode("ascii", "replace")
-    host = str(host).strip().strip("[]").lower()
-    if host in ("", "*") or host in _LOCAL_NAMES or host.endswith(".localhost"):
-        return True
-    try:
-        return ipaddress.ip_address(host.split("%")[0]).is_loopback
-    except ValueError:
-        return False
-
-
-def _refuse(what, host):
-    print(f"code-police: bloqueada {what} hacia {host!r} (fuera de este equipo)", file=sys.stderr, flush=True)
-    raise PermissionError(f"Code Police bloqueó {what} hacia {host!r}: fuera de este equipo")
-
-
-def _hook(event, args):
-    if event in ("socket.connect", "socket.sendto", "socket.sendmsg"):
-        address = args[1] if len(args) > 1 else None
-        if isinstance(address, tuple) and address and not _local(address[0]):
-            _refuse("una conexión", address[0])
-    elif event in ("socket.getaddrinfo", "socket.gethostbyname", "socket.gethostbyname_ex"):
-        if args and not _local(args[0]):
-            _refuse("una resolución de nombre", args[0])
-    elif event == "socket.gethostbyaddr":
-        if args and not _local(args[0]):
-            _refuse("una resolución inversa", args[0])
-    elif event == "socket.getnameinfo":
-        sockaddr = args[0] if args else None
-        if isinstance(sockaddr, tuple) and sockaddr and not _local(sockaddr[0]):
-            _refuse("una resolución inversa", sockaddr[0])
-
-
-sys.addaudithook(_hook)
-_mark = os.environ.get("CODE_POLICE_NETGUARD_MARK")
-if _mark:
-    try:
-        open(_mark, "a").close()
-    except OSError:
-        pass
-'''
-
-
-def _netguard(base: Path, run_id: str) -> tuple[Path, Path]:
-    """The folder to put first on PYTHONPATH, and the marker file the guard creates when it loads."""
-    folder = ensure_private_dir(base / NETGUARD_DIR)
-    atomic_write(folder / "sitecustomize.py", NETGUARD_SOURCE, mode=0o600)
-    return folder, folder / f"activo-{run_id}"
-
-
-def network_status(base: Path, run_id: str, allowed: bool, system_block: bool) -> str:
-    if allowed:
-        return netblock.STATUS_ALLOWED
-    if system_block:
-        return netblock.STATUS_SYSTEM
-    if (base / NETGUARD_DIR / f"activo-{run_id}").exists():
-        return netblock.STATUS_PYTHON_ONLY
-    return netblock.STATUS_NONE
 
 
 # Inside the real project only these may be referenced (the interpreter and dependencies, never the code or data).
@@ -338,18 +256,24 @@ class _Launch:
     port: str
     run_id: str
     system_block: bool
+    ports: list[int]
 
 
 def _launch(base: Path, sandbox: Path, command: list[str], env: dict[str, str] | None,
-            inherit_env: list[str] | None, allow_network: bool) -> _Launch:
-    """How to run a command in the copy: clean environment, placeholders filled in, network block in front."""
+            inherit_env: list[str] | None, allow_network: bool, allow_ports: list[int] | None) -> _Launch:
+    """How to run a command in the copy: clean environment, placeholders filled in, network block in front.
+
+    The block lets it reach, on this machine, only its own port, the ports the user approved, and Unix sockets
+    inside the run folder.
+    """
     port = str(free_local_port())
     run_id = secrets.token_hex(8)
+    ports = sorted({int(port), *(allow_ports or [])})
     extra = {k: expand(v, port=port, sandbox=sandbox) for k, v in (env or {}).items()}
-    child_env = _child_env(base, extra, inherit_env or [], port, run_id, allow_network)
-    block = [] if allow_network else netblock.prefix(base / NETGUARD_DIR)
+    child_env = _child_env(base, extra, inherit_env or [], port, run_id, allow_network, ports)
+    block = [] if allow_network else netblock.prefix(base / netguard.DIR, ports=ports, unix_dir=base)
     argv = block + [expand(arg, port=port, sandbox=sandbox) for arg in command]
-    return _Launch(argv, child_env, port, run_id, bool(block))
+    return _Launch(argv, child_env, port, run_id, bool(block), ports)
 
 
 def start(
@@ -362,6 +286,7 @@ def start(
     allow_all_interfaces: bool = False,
     reuse_sandbox: bool = False,
     allow_network: bool = False,
+    allow_ports: list[int] | None = None,
 ) -> ServiceState:
     check_command(command, env or {}, project)
     project = project.resolve()
@@ -375,7 +300,7 @@ def start(
     if not (reuse_sandbox and sandbox.is_dir()):
         sandbox = make_sandbox(project)
     _refuse_parent_env(sandbox)
-    launch = _launch(base, sandbox, command, env, inherit_env, allow_network)
+    launch = _launch(base, sandbox, command, env, inherit_env, allow_network, allow_ports)
     log_path = base / LOG_FILE
 
     flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
@@ -409,7 +334,8 @@ def start(
         state.host, state.port = check_address(preferred[0][0]), preferred[0][1]
         state.listeners = [f"{h}:{p}" for h, p in found]
         state.exposure_allowed = allow_all_interfaces
-        state.network = network_status(base, launch.run_id, allow_network, launch.system_block)
+        state.network = netguard.status(base, launch.run_id, allow_network, launch.system_block)
+        state.allowed_ports = sorted(set(allow_ports or []))
         state.save(base)
     except BaseException:
         stop(project)
@@ -465,6 +391,7 @@ def prepare(
     inherit_env: list[str] | None = None,
     timeout: float = 600.0,
     allow_network: bool = False,
+    allow_ports: list[int] | None = None,
 ) -> tuple[int, list[str], str]:
     """Run a setup command (migrations, seed, scripts) inside the sandbox copy.
 
@@ -480,7 +407,7 @@ def prepare(
     if not sandbox.is_dir():
         raise ServiceError("No hay copia aislada todavía: ejecuta `code-police sandbox` primero.")
     _refuse_parent_env(sandbox)
-    launch = _launch(base, sandbox, command, env, inherit_env, allow_network)
+    launch = _launch(base, sandbox, command, env, inherit_env, allow_network, allow_ports)
     try:
         proc = subprocess.Popen(launch.argv, cwd=sandbox, env=launch.env, stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE, stdin=subprocess.DEVNULL,
@@ -501,8 +428,8 @@ def prepare(
         raise
     output = (stdout + stderr).decode("utf-8", "replace").splitlines()  # any output, even not UTF-8, is shown
     _save_output(project, output)
-    blocked = [line for line in output if line.startswith(NETGUARD_LOG_PREFIX)]
+    blocked = [line for line in output if line.startswith(netguard.LOG_PREFIX)]
     rest = [line for line in output if line not in blocked]
     lines = blocked[:5] + rest[-(PREPARE_OUTPUT_LINES - len(blocked[:5])):]  # what was blocked always shows
     return (proc.returncode, [hide_secret_line(safe_line(line, 300)) for line in lines],
-            network_status(base, launch.run_id, allow_network, launch.system_block))
+            netguard.status(base, launch.run_id, allow_network, launch.system_block))

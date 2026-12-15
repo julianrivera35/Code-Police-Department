@@ -1,8 +1,7 @@
 import json
-import sys
 
 import pytest
-from oscompat import shell_tool, symlink
+from oscompat import fake_tool, symlink
 from samples import GITLEAKS, OSV, SEMGREP, TRIVY
 
 from code_police import cli
@@ -10,8 +9,7 @@ from code_police.scan import run_scan
 
 # A fake scanner: writes a canned report to the path given after
 # --output / --report-path, records its arguments, and exits with a set code.
-FAKE = """#!{python}
-import json, pathlib, sys
+FAKE = """import json, pathlib, sys
 args = sys.argv[1:]
 if args and args[0] in ("--version", "version", "-version"):
     print("{name} version {version}")
@@ -27,8 +25,7 @@ sys.exit({code})
 def make_tool(bin_dir, name, report, *, code=0, version="2.0.0"):
     log = bin_dir / f"{name}.args.json"
     path = bin_dir / name
-    shell_tool(path, FAKE.format(python=sys.executable, name=name, version=version, log=str(log),
-                                 report=json.dumps(report), code=code))
+    fake_tool(path, FAKE.format(name=name, version=version, log=str(log), report=json.dumps(report), code=code))
     return log
 
 

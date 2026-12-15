@@ -1,12 +1,15 @@
 
-from oscompat import shell_tool
+from oscompat import fake_tool, path_with, system_path
 
 from code_police.graph import GRAPH_DIR, ensure_graph
 
-FAKE = """#!/bin/sh
-printf '%s\\n' "$@" > "{log}/args"
-env > "{log}/env"
-mkdir -p "$PWD/graphify-out" && echo '{{}}' > "$PWD/graphify-out/graph.json"
+FAKE = """import os, pathlib, sys
+log = pathlib.Path({log!r})
+(log / "args").write_text("\\n".join(sys.argv[1:]) + "\\n")
+(log / "env").write_text("\\n".join(f"{{k}}={{v}}" for k, v in os.environ.items()) + "\\n")
+out = pathlib.Path.cwd() / "graphify-out"
+out.mkdir(exist_ok=True)
+(out / "graph.json").write_text("{{}}")
 """
 
 
@@ -14,9 +17,8 @@ def fake_graphify(tmp_path, monkeypatch, body=FAKE):
     bin_dir, log = tmp_path / "bin", tmp_path / "log"
     bin_dir.mkdir()
     log.mkdir()
-    tool = bin_dir / "graphify"
-    shell_tool(tool, body.format(log=log))
-    monkeypatch.setenv("PATH", f"{bin_dir}:/usr/bin:/bin")
+    fake_tool(bin_dir / "graphify", body.format(log=str(log)))
+    monkeypatch.setenv("PATH", path_with(bin_dir))
     return log
 
 
@@ -39,16 +41,16 @@ def test_graph_is_built_code_only_without_api_keys(tmp_path, monkeypatch):
 def test_graph_missing_or_failing(tmp_path, monkeypatch):
     project = tmp_path / "p"
     project.mkdir()
-    monkeypatch.setenv("PATH", "/usr/bin:/bin")
+    monkeypatch.setenv("PATH", system_path())
     assert ensure_graph(project) == "missing"
-    fake_graphify(tmp_path, monkeypatch, body="#!/bin/sh\nexit 3\n")
+    fake_graphify(tmp_path, monkeypatch, body="import sys\nsys.exit(3)\n")
     assert ensure_graph(project) == "failed"
     assert not (project / GRAPH_DIR).exists()
 
 
-QUERY = """#!/bin/sh
-env > "{log}/env"
-echo "app/seed.py:3  load()   TOKEN = 'acme_demo_ana_9f3c2b7e5d1a4c8b'"
+QUERY = """import os, pathlib
+pathlib.Path({log!r}, "env").write_text("\\n".join(f"{{k}}={{v}}" for k, v in os.environ.items()) + "\\n")
+print("app/seed.py:3  load()   TOKEN = 'acme_demo_ana_9f3c2b7e5d1a4c8b'")
 """
 
 
@@ -76,10 +78,9 @@ def test_built_map_is_kept_out_of_git(tmp_path, monkeypatch):
     assert (project / GRAPH_DIR / ".gitignore").read_text().strip().endswith("*")
 
 
-OUTLINE = """#!/bin/sh
-echo "app/a/forum.py:1  uno()"
-echo "app/b/forum.py:1  Hilo"
-echo "app/a/forum.py:4  dos()"
+OUTLINE = """print("app/a/forum.py:1  uno()")
+print("app/b/forum.py:1  Hilo")
+print("app/a/forum.py:4  dos()")
 """
 
 
@@ -100,7 +101,8 @@ def test_an_existing_map_is_reused_even_if_it_cannot_be_refreshed(tmp_path, monk
     project = tmp_path / "p"
     (project / GRAPH_DIR).mkdir(parents=True)
     (project / GRAPH_DIR / "graph.json").write_text('{"nodes": []}')  # e.g. built by the user with /graphify
-    log = fake_graphify(tmp_path, monkeypatch, body='#!/bin/sh\nprintf "%s\\n" "$@" > "{log}/args"\nexit 2\n')
+    log = fake_graphify(tmp_path, monkeypatch, body='import pathlib, sys\n'
+                        'pathlib.Path({log!r}, "args").write_text("\\n".join(sys.argv[1:]))\nsys.exit(2)\n')
     assert ensure_graph(project) == "existing"
     assert (log / "args").read_text().split()[0] == "update"  # it tried to refresh, never to rebuild with AI
     assert (project / GRAPH_DIR / "graph.json").read_text() == '{"nodes": []}'

@@ -1,19 +1,17 @@
 import json
-import os
 
-from oscompat import shell_tool
+from oscompat import fake_tool, system_path
 
 from code_police import cli, doctor
 from code_police.doctor import Tool, check_tools
 
 
 def _fake_tool(directory, name, output):
-    path = directory / name
-    return shell_tool(path, f"#!/bin/sh\necho '{output}'\n")
+    return fake_tool(directory / name, f"print({output!r})\n")
 
 
 def test_check_tools_reports_found_and_missing(tmp_path, monkeypatch):
-    _fake_tool(tmp_path, "faketool", "faketool version 1.2.3")
+    made = _fake_tool(tmp_path, "faketool", "faketool version 1.2.3")
     monkeypatch.setenv("PATH", str(tmp_path))
     tools = (
         Tool("Fake", "faketool", "x", ("rapido",), "brew install fake", "other"),
@@ -23,7 +21,7 @@ def test_check_tools_reports_found_and_missing(tmp_path, monkeypatch):
     found, missing = check_tools(tools)
 
     assert found.found and found.version == "1.2.3"
-    assert found.path == os.path.join(str(tmp_path), "faketool")
+    assert found.path == str(made)
     assert not missing.found and missing.version is None and missing.path is None
 
 
@@ -51,8 +49,8 @@ def test_find_tool_also_looks_in_the_user_tool_folder(tmp_path, monkeypatch):
     home = tmp_path / "home"
     tool = home / ".local" / "bin" / "graphify"
     tool.parent.mkdir(parents=True)
-    shell_tool(tool, "#!/bin/sh\n")
+    tool = fake_tool(tool, "")
     monkeypatch.setenv("HOME", str(home))
-    monkeypatch.setenv("PATH", "/usr/bin:/bin")
+    monkeypatch.setenv("PATH", system_path())
     assert find_tool("graphify") == str(tool.resolve())
     assert find_tool("graphify", project=home) is None  # never a tool inside the reviewed project

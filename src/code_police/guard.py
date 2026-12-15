@@ -14,12 +14,13 @@ Layers implemented in this module:
    before it is followed.
 4. Process lockdown. `lockdown()` installs a Python audit hook, which cannot be
    removed, that blocks any socket connection, datagram or name lookup to
-   something that is not loopback, whatever library tries it.
+   something that is not loopback (Unix sockets included), whatever library
+   tries it.
 
 The audit hook covers this Python process only. Programs Code Police starts (the
 app under test, its setup commands, the scanners) are confined separately: by the
 system network block where the OS offers one (``netblock``, macOS) and by a
-Python-level hook loaded into the app (``appserver.NETGUARD_SOURCE``).
+Python-level hook loaded into the app (``netguard``).
 """
 
 from __future__ import annotations
@@ -256,10 +257,8 @@ _BLOCKED_AFTER_LOCKDOWN = frozenset({"subprocess.Popen", "os.system", "os.exec",
 
 def _audit(event: str, args: tuple) -> None:
     if event in ("socket.connect", "socket.sendto", "socket.sendmsg"):
-        sock, address = args[0], args[-1]
-        family = getattr(sock, "family", None)
-        if family == getattr(socket, "AF_UNIX", object()):
-            return  # local Unix sockets (e.g. the Docker daemon) never leave the machine
+        address = args[-1]
+        # Unix sockets are refused too: the Docker daemon's, for one, could start a container with network access.
         if address is None and event != "socket.connect":
             return  # send on an already-connected socket: its connect was checked
         host = address[0] if isinstance(address, tuple) and address else address

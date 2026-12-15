@@ -11,7 +11,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from code_police import __version__, appserver, evidence, graph, offline, probe, procs, service, sqlitedb
+from code_police import __version__, appserver, evidence, graph, netguard, offline, probe, procs, service, sqlitedb
 from code_police.brief import build_brief
 from code_police.checks import CHECKS, run_checks
 from code_police.doctor import as_json_dict, check_tools
@@ -144,6 +144,13 @@ def _non_negative_int(text: str) -> int:
     value = int(text)
     if value < 0:
         raise argparse.ArgumentTypeError("no puede ser negativo")
+    return value
+
+
+def _port(text: str) -> int:
+    value = _positive_int(text)
+    if value > 65535:
+        raise argparse.ArgumentTypeError(f"{text} no es un puerto (1-65535).")
     return value
 
 
@@ -317,9 +324,11 @@ def _cmd_serve(args: argparse.Namespace) -> int:
     service.prepare_probe_dirs(project)
     state = service.start(project, command, env=env, inherit_env=args.inherit_env, timeout=args.timeout,
                           allow_all_interfaces=args.allow_all_interfaces, reuse_sandbox=args.reuse_sandbox,
-                          allow_network=args.allow_network)
+                          allow_network=args.allow_network, allow_ports=args.allow_port)
     info = {"status": "running", "pid": state.pid, "address": f"{state.host}:{state.port}",
             "network": state.network, "listeners": state.listeners, "sandbox": state.sandbox, "log": state.log}
+    if state.allowed_ports:
+        info["allowed_ports"] = state.allowed_ports
     outbound = sqlitedb.outbound_integrations(project)
     if outbound:
         info["warning"] = OUTBOUND_WARNING
@@ -332,8 +341,9 @@ def _cmd_prepare(args: argparse.Namespace) -> int:
     command = args.command_line[1:] if args.command_line[:1] == ["--"] else args.command_line
     code, lines, network = appserver.prepare(project_root(), command, env=_parse_pairs(args.env, "=", "Variable"),
                                              inherit_env=args.inherit_env, timeout=args.timeout,
-                                             allow_network=args.allow_network)
-    print(_dump({"exit_code": code, "network": network, "output_tail": lines,
+                                             allow_network=args.allow_network, allow_ports=args.allow_port)
+    ports = {"allowed_ports": sorted(set(args.allow_port))} if args.allow_port else {}
+    print(_dump({"exit_code": code, "network": network, **ports, "output_tail": lines,
                  "output_file": f"{OUT_DIR}/{appserver.PREPARE_LOG_DIR}/{appserver.LAST_PREPARE_LOG}"},
                 ensure_ascii=False))
     return 0 if code == 0 else 3  # the command ran, and failed: not a refusal by Code Police
@@ -342,6 +352,7 @@ def _cmd_prepare(args: argparse.Namespace) -> int:
 def _cmd_stop(args: argparse.Namespace) -> int:
     project = project_root()
     stopped = service.stop(project)
+    evidence.harden_pending(project)
     print("App detenida." if stopped else "No había ninguna app corriendo.")
     sessions = real_subdir(project, OUT_DIR, appserver.SESSIONS_DIR)  # never through a symlink
     if sessions is not None:
@@ -351,10 +362,11 @@ def _cmd_stop(args: argparse.Namespace) -> int:
         return 0
     log = read_regular(run_dir(project) / appserver.LOG_FILE, 5_000_000) or b""
     blocked = [line for line in log.decode("utf-8", "replace").splitlines()
-               if line.startswith(appserver.NETGUARD_LOG_PREFIX)]
+               if line.startswith(netguard.LOG_PREFIX)]
     if blocked:
-        print(f"La app intentó {len(blocked)} conexiones o resoluciones fuera de este equipo y todas se bloquearon "
-              "(detalle en el registro de la app, `code-police paths`). Puede ser evidencia (SSRF, webhooks).")
+        print(f"La app intentó {len(blocked)} conexiones o resoluciones bloqueadas: fuera de este equipo, a otros "
+              "servicios locales o a sockets ajenos a la prueba (detalle en el registro de la app, `code-police "
+              "paths`). Puede ser evidencia (SSRF, webhooks).")
     else:
         print("No se registraron intentos de la app de conectarse fuera de este equipo.")
     return 0
@@ -386,6 +398,7 @@ def _cmd_http(args: argparse.Namespace) -> int:
         raise ValueError(f"--find admite como máximo {MAX_FIND_PATTERN} caracteres.")
     project = project_root()
     service.prepare_probe_dirs(project)
+    evidence.harden_pending(project)  # what an interrupted earlier request left unmasked
     headers = _parse_pairs(args.header, ":", "Cabecera")
     cookies = _parse_pairs(args.cookie, "=", "Cookie")
     data = _read_data_file(args.data_file) if args.data_file else args.data
@@ -652,6 +665,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_serve.add_argument("--allow-network", action="store_true",
                          help="No bloquear las conexiones de la app fuera de este equipo (por defecto se bloquean "
                               "en apps Python). Solo con el sí explícito del usuario.")
+    p_serve.add_argument("--allow-port", action="append", type=_port, metavar="PUERTO",
+                         help="Permitir que la app se conecte a este puerto local (p. ej. la base de datos de "
+                              "prueba). Por defecto solo alcanza su propio puerto. Solo con el sí explícito del "
+                              "usuario.")
     p_serve.add_argument("--allow-all-interfaces", action="store_true",
                          help="Aceptar una app que escucha en todas las interfaces (solo con permiso del usuario).")
     p_serve.add_argument("command_line", nargs=argparse.REMAINDER, metavar="-- COMANDO",
@@ -668,6 +685,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_prep.add_argument("--allow-network", action="store_true",
                         help="No bloquear las conexiones del comando fuera de este equipo (por defecto se bloquean "
                              "en comandos Python). Solo con el sí explícito del usuario.")
+    p_prep.add_argument("--allow-port", action="append", type=_port, metavar="PUERTO",
+                        help="Permitir que el comando se conecte a este puerto local (p. ej. la base de datos de "
+                             "prueba). Solo con el sí explícito del usuario.")
     p_prep.add_argument("command_line", nargs=argparse.REMAINDER, metavar="-- COMANDO",
                         help="Comando a ejecutar dentro de la copia, después de --.")
     p_prep.set_defaults(func=_cmd_prepare)

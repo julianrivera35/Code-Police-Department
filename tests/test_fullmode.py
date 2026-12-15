@@ -7,6 +7,7 @@ The "app" is a tiny local HTTP server written below; nothing leaves 127.0.0.1.
 
 import json
 import os
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -345,6 +346,87 @@ def test_system_block_stops_native_code_and_child_programs(project):
     out = json.loads(cp(project, "prepare", "--", "/usr/bin/curl", "-sS", "-m", "2", "http://192.0.2.1/",
                         check=False).stdout)
     assert out["exit_code"] != 0
+    with socket.socket() as other:  # another service on this machine: out of reach for any program
+        other.bind(("127.0.0.1", 0))
+        other.listen()
+        url = f"http://127.0.0.1:{other.getsockname()[1]}/"
+        out = json.loads(cp(project, "prepare", "--", "/usr/bin/curl", "-sS", "-m", "2", url, check=False).stdout)
+    assert out["exit_code"] == 7  # "failed to connect" (a timeout, 28, would mean it got through)
+
+
+LOCAL_PORT_PROBE = textwrap.dedent("""
+    import socket, sys
+    try:
+        socket.create_connection(("127.0.0.1", int(sys.argv[1])), timeout=5).close()
+        print("conexion permitida")
+    except OSError as exc:
+        print("conexion bloqueada", type(exc).__name__)
+""")
+
+
+def test_setup_commands_reach_only_approved_local_ports(project):
+    """The user's real database, a local proxy or tunnel: other services on this machine are out of reach."""
+    cp(project, "sandbox")
+    with socket.socket() as other:
+        other.bind(("127.0.0.1", 0))
+        other.listen()
+        port = str(other.getsockname()[1])
+        out = json.loads(cp(project, "prepare", "--", sys.executable, "-c", LOCAL_PORT_PROBE, port).stdout)
+        assert any(line.startswith("conexion bloqueada") for line in out["output_tail"]), out
+        out = json.loads(cp(project, "prepare", "--allow-port", port, "--", sys.executable, "-c", LOCAL_PORT_PROBE,
+                            port).stdout)
+        assert any(line.startswith("conexion permitida") for line in out["output_tail"]), out
+        assert out["allowed_ports"] == [int(port)]
+
+
+UNIX_PROBE = textwrap.dedent("""
+    import socket, sys
+    s = socket.socket(socket.AF_UNIX)
+    try:
+        s.connect(sys.argv[1])
+        print("socket permitido")
+    except OSError as exc:
+        print("socket bloqueado", type(exc).__name__)
+""")
+
+
+@pytest.mark.skipif(sys.platform == "win32" or not hasattr(socket, "AF_UNIX"), reason="Unix sockets")
+def test_setup_commands_cannot_use_unix_sockets_outside_the_run(project):
+    """Like the Docker daemon's: it could start a container with network access and the user's folders."""
+    import shutil
+    import tempfile
+
+    cp(project, "sandbox")
+    folder = tempfile.mkdtemp(dir="/tmp")  # short: a Unix socket path holds about 100 characters
+    try:
+        path = os.path.join(folder, "docker.sock")
+        with socket.socket(socket.AF_UNIX) as server:
+            server.bind(path)
+            server.listen()
+            out = json.loads(cp(project, "prepare", "--", sys.executable, "-c", UNIX_PROBE, path).stdout)
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+    assert any(line.startswith("socket bloqueado") for line in out["output_tail"]), out
+
+
+PIPE_PROBE = textwrap.dedent(r"""
+    for target in ("\\.\pipe\docker_engine", "\\no-existe.invalid\c$\x"):
+        try:
+            open(target).close()
+            print("sin bloquear", target)
+        except PermissionError:
+            print("bloqueado", target)
+        except OSError:
+            print("sin bloquear", target)
+""")
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows named pipes and shares")
+def test_setup_commands_cannot_open_windows_pipes_or_shares(project):
+    """Docker Desktop listens on a named pipe; a network share is a connection to another machine."""
+    cp(project, "sandbox")
+    out = json.loads(cp(project, "prepare", "--", sys.executable, "-c", PIPE_PROBE).stdout)
+    assert sum(line.startswith("bloqueado") for line in out["output_tail"]) == 2, out
 
 
 def test_malformed_command_is_explained(project):
