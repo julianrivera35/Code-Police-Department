@@ -177,3 +177,7 @@ python3 -m venv .venv
 ```
 
 Code Police no tiene dependencias en tiempo de ejecución: solo usa la biblioteca estándar de Python.
+
+## Licencia
+
+[MIT](LICENSE). Puedes usar, modificar y distribuir Code Police libremente, siempre que conserves el aviso de copyright con el nombre del autor y la licencia.

@@ -7,11 +7,13 @@ name = "code-police"
 dynamic = ["version"]
 description = "Ethical-hacking skill for AI coding agents: finds, confirms and fixes vulnerabilities in your project, always locally."
 readme = "README.md"
+license = { text = "MIT" }
 requires-python = ">=3.10"
 # Sin dependencias en tiempo de ejecución a propósito: instalación liviana.
 dependencies = []
 keywords = ["security", "pentesting", "owasp", "claude-code", "codex", "agent-skills", "vibe-coding"]
 classifiers = [
+    "License :: OSI Approved :: MIT License",
     "Programming Language :: Python :: 3",
     "Topic :: Security",
     "Topic :: Software Development :: Testing",
@@ -31,7 +33,7 @@ packages = ["src/code_police"]
 
 # Explicit list: nothing else from the working folder may end up in a published package.
 [tool.hatch.build.targets.sdist]
-only-include = ["src", "tests", "README.md", "pyproject.toml"]
+only-include = ["src", "tests", "README.md", "LICENSE", "pyproject.toml"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
