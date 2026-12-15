@@ -355,7 +355,7 @@ def test_docker_desktop_cli_is_found_outside_path_and_credited_in_doctor(tmp_pat
 
     home = Path(os.environ["HOME"])  # the private HOME the fixtures give each test
     docker = fake_tool(home / ".docker" / "bin" / "docker", "print('Docker version 29.0.0')\n")
-    monkeypatch.setenv("PATH", path_with(tmp_path / "empty"))
+    monkeypatch.setenv("PATH", str(tmp_path / "empty"))  # not even the system folders: CI runners have Docker there
     assert find_tool("docker") == str(docker)  # an agent opened before Docker Desktop was installed
     [cli_tool] = [t for t in TOOLS if t.command == "supabase"]
     assert cli_tool.credit == "Supabase, Inc. y colaboradores · MIT · https://github.com/supabase/cli"
