@@ -149,6 +149,7 @@ def _child_env(base: Path, extra: dict[str, str], inherit: list[str], port: str,
         "HOME": str(home), "TMPDIR": str(tmp), **_windows_private_dirs(home, tmp),
         "HOST": "127.0.0.1", "BIND": "127.0.0.1", "PORT": port,
         "FLASK_RUN_HOST": "127.0.0.1", "FLASK_RUN_PORT": port, "PYTHONUNBUFFERED": "1",
+        "PYTHONIOENCODING": "utf-8",  # output Code Police reads as UTF-8 (Windows would use its ANSI code page)
         RUN_ID_VAR: run_id,
         **_DEBUG_OFF,  # set before the app starts, so a .flaskenv in the copy cannot turn the debugger on
     })

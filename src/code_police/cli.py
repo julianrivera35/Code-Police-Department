@@ -798,7 +798,16 @@ _EXPECTED_ERRORS = (ValueError, re.error, OSError, service.ServiceError, procs.P
                     sqlite3.Error)
 
 
+def _utf8_output() -> None:
+    """Print in UTF-8 everywhere. On Windows a pipe (an agent reading the output) defaults to the ANSI code page,
+    which cannot encode many characters of project content: printing them would crash the command."""
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
+
+
 def main(argv: list[str] | None = None) -> int:
+    _utf8_output()
     args = build_parser().parse_args(argv)
     if getattr(args, "all", False) and getattr(args, "platform", None):
         print("Usa --all o --platform, no ambos.", file=sys.stderr)

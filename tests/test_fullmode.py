@@ -16,7 +16,7 @@ from pathlib import Path
 import pytest
 from oscompat import symlink
 
-from code_police import netblock
+from code_police import netblock, procs
 
 EXPECTED_NETWORK = netblock.STATUS_SYSTEM if netblock.available() else netblock.STATUS_PYTHON_ONLY
 
@@ -96,7 +96,7 @@ SERVER = textwrap.dedent(
 
 def cp(project, *args, check=True, env=None):
     proc = subprocess.run([sys.executable, "-m", "code_police", *args], cwd=project,
-                          capture_output=True, text=True, timeout=60, env=env)
+                          capture_output=True, text=True, encoding="utf-8", timeout=60, env=env)
     if check:
         assert proc.returncode == 0, proc.stderr
     return proc
@@ -293,14 +293,9 @@ def test_prepare_timeout_stops_what_the_command_started(project):
     assert out.returncode == 2 and "se detuvo" in out.stderr
     pid = int((Path(paths(project)["sandbox"]) / "hijo.pid").read_text())
     deadline = time.monotonic() + 5
-    while time.monotonic() < deadline:
-        try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
-            return
+    while procs.start_time(pid) and time.monotonic() < deadline:  # never os.kill(pid, 0): on Windows it kills
         time.sleep(0.1)
-    os.kill(pid, 9)
-    pytest.fail("the process started by the setup command kept running after the timeout")
+    assert not procs.start_time(pid), "the process started by the setup command kept running after the timeout"
 
 
 def test_test_data_survives_keep_and_prepare_output_is_saved(project):
@@ -361,7 +356,7 @@ def test_malformed_command_is_explained(project):
 
 
 def test_app_that_crashes_reports_its_log(project):
-    (project / "broken.py").write_text("raise SystemExit('falta configuración')\n")
+    (project / "broken.py").write_text("raise SystemExit('falta configuración')\n", encoding="utf-8")
     out = cp(project, "serve", "--", sys.executable, "broken.py", check=False)
     assert out.returncode == 2 and "falta configuración" in out.stderr
 

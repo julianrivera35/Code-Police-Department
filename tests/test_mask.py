@@ -74,6 +74,11 @@ APP_NAME=Academia
 
 def test_mask_refuses_special_files(tmp_path):
     import os
+
+    import pytest
+
+    if not hasattr(os, "mkfifo"):
+        pytest.skip("Windows has no FIFOs")
     fifo = tmp_path / ".env"
     os.mkfifo(fifo)
     assert cli.main(["mask", str(fifo)]) == 2

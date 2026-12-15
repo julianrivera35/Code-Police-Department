@@ -6,6 +6,7 @@ guard must refuse them before any connection is attempted.
 """
 
 import json
+import socket
 import subprocess
 import sys
 import textwrap
@@ -244,7 +245,8 @@ LOCKDOWN_SCRIPT = textwrap.dedent(
         path = os.path.join(tempfile.mkdtemp(), "s")
         srv = socket.socket(socket.AF_UNIX); srv.bind(path); srv.listen(1)
         c = socket.socket(socket.AF_UNIX); c.connect(path); c.close(); srv.close()
-    attempt("unix_socket", unix_socket)
+    if hasattr(socket, "AF_UNIX"):  # not in every Windows build of Python
+        attempt("unix_socket", unix_socket)
 
     import subprocess
     attempt("child_process", lambda: subprocess.run(["true"]))
@@ -260,6 +262,8 @@ def test_lockdown_blocks_everything_but_loopback():
     proc = subprocess.run([sys.executable, "-c", LOCKDOWN_SCRIPT], capture_output=True, text=True, timeout=60)
     assert proc.returncode == 0, proc.stderr
     results = json.loads(proc.stdout.strip().splitlines()[-1])
+    if not hasattr(socket, "AF_UNIX"):
+        results["unix_socket"] = "allowed"  # nothing to try on this system
     assert results == {
         "locked": True,
         "own_service": "allowed",

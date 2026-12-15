@@ -133,7 +133,8 @@ def test_evidence_numbering_goes_past_9999_and_cookie_jars_are_private(tmp_path)
 
     atomic_write(jar, '{"session": "x"}', mode=0o600)  # what probe.py now does
     assert victim.read_text() == "keep" and not jar.is_symlink()
-    assert stat_module.S_IMODE(jar.stat().st_mode) == 0o600
+    if sys.platform != "win32":  # Windows protects files with ACLs, not mode bits
+        assert stat_module.S_IMODE(jar.stat().st_mode) == 0o600
 
 
 def test_odd_files_and_options_never_crash(tmp_path, monkeypatch, capsys):
@@ -142,7 +143,8 @@ def test_odd_files_and_options_never_crash(tmp_path, monkeypatch, capsys):
     from code_police.stack import detect
 
     (tmp_path / "package.json").write_text("[]")
-    os.mkfifo(tmp_path / "requirements.txt")  # would hang a plain read
+    if hasattr(os, "mkfifo"):  # Windows has no FIFOs
+        os.mkfifo(tmp_path / "requirements.txt")  # would hang a plain read
     st = detect(tmp_path)
     assert st.frameworks == []
     monkeypatch.chdir(tmp_path)
