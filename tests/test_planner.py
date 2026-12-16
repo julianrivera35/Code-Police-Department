@@ -120,7 +120,8 @@ def test_a_react_and_supabase_app_without_backend_routes_is_planned_by_folder(tm
     assert names[0] == "src/pages" and data["modules"][0]["auth"]  # sign-in code first
     pages = data["modules"][0]
     assert "direct_writes" in pages["flags"]
-    migrations = next(m for m in data["modules"] if m["name"] == "supabase/migrations")
+    migrations = next(m for m in data["modules"] if m["schema"])
+    assert migrations["name"] == "esquema de la base: supabase/migrations (estado vigente)"
     assert "policies" in migrations["flags"] and migrations["risk"] > 0
     assert "src/components" in names
     edge = next(m for m in data["modules"] if m["name"] == "send-email")  # an edge function is a route
@@ -132,12 +133,12 @@ def test_a_folder_too_big_for_one_review_is_split(tmp_path):
     from code_police.planner import MODULE_MAX_LINES
 
     third, two_thirds = MODULE_MAX_LINES // 3, MODULE_MAX_LINES * 2 // 3
-    write(tmp_path, {f"supabase/migrations/2024010{i}_m.sql": "select 1;\n" * third for i in range(5)})
+    write(tmp_path, {f"legacy/2024010{i}_m.py": "x = 1\n" * third for i in range(5)})
     write(tmp_path, {"src/features/billing/a.ts": "x\n" * two_thirds, "src/features/billing/b.ts": "x\n" * two_thirds,
                      "src/features/chat/a.ts": "x\n" * 10, "src/app.ts": "x\n" * 10})
     names = sorted(m["name"] for m in plan(tmp_path)["modules"])
-    assert names == ["src (archivos sueltos)", "src/features/billing (1/2)", "src/features/billing (2/2)",
-                     "src/features/chat", "supabase/migrations (1/2)", "supabase/migrations (2/2)"]
+    assert names == ["legacy (1/2)", "legacy (2/2)", "src (archivos sueltos)", "src/features/billing (1/2)",
+                     "src/features/billing (2/2)", "src/features/chat"]
 
 
 def test_route_modules_are_named_by_their_feature(tmp_path):
@@ -148,3 +149,34 @@ def test_route_modules_are_named_by_their_feature(tmp_path):
     assert _module_name("supabase/functions/send-email/index.ts") == "send-email"
     assert _module_name("app/(tienda)/carrito/+server.ts") == "carrito"
     assert _module_name("app/auth/routes.py") == "auth" and _module_name("shop.py") == "shop"
+
+
+def test_migrations_are_one_module_sized_by_the_schema_they_leave(tmp_path):
+    from code_police.planner import _current_schema
+
+    body = "  perform 1;\n" * 200
+    migrations = {
+        "supabase/migrations/20240101_tablas.sql": (
+            "create table notes (id bigint, user_id uuid);\nalter table notes enable row level security;\n"
+            "create table vieja (id bigint);\ncreate policy \"todos\" on notes for select using (true);\n"),
+        "supabase/migrations/20240102_datos.sql": "insert into notes values (1, null);\n" * 300,
+        "supabase/migrations/20240103_quitar.sql": ('drop table vieja;\ndrop policy "todos" on notes;\n'
+                                                    'create policy "propias" on notes using (auth.uid() = user_id);\n'),
+    }
+    for version in range(10):  # the same function, rewritten ten times
+        migrations[f"supabase/migrations/2024020{version}_f.sql"] = (
+            f"create or replace function public.es_admin() returns bool language plpgsql security definer as $$\n"
+            f"begin\n{body}  return {version} > 8;\nend $$;\n")
+    write(tmp_path, migrations)
+    files = sorted(migrations)
+    schema = _current_schema(tmp_path, files)
+    assert "return 9 > 8" in schema and "return 0 > 8" not in schema  # only the last version of the function
+    assert "vieja" not in schema and '"todos"' not in schema and "insert into" not in schema
+    assert '"propias"' in schema and "enable row level security" in schema
+
+    data = plan(tmp_path)
+    module = next(m for m in data["modules"] if m["schema"])
+    history = sum(text.count("\n") for text in migrations.values())
+    assert module["files"] == files and module["lines"] < history / 5
+    assert {"policies", "security_definer"} <= set(module["flags"])
+    assert [m["name"] for m in data["modules"]] == ["esquema de la base: supabase/migrations (estado vigente)"]

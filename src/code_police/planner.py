@@ -7,9 +7,11 @@ subscription. This planner, which reads code statically and spends no tokens:
    routes is a feature module, together with the local files it imports
    (Python, JavaScript, TypeScript); the shared security core (configuration,
    models, authentication, permissions, the Supabase client) is a module of its
-   own that goes with the first batch; the rest (a frontend, SQL migrations,
-   edge functions…) is grouped by folder, splitting a folder while it is too big
-   for one review;
+   own that goes with the first batch; SQL migrations are one module, the
+   schema as they leave it (sized by the last definition of each table,
+   policy and function, not by the history); the rest (a frontend, edge
+   functions…) is grouped by folder, splitting a folder while it is too big for
+   one review;
 2. scores each module by risk (unguarded writes, uploads, raw SQL or HTML,
    outgoing requests, shell, service keys, policies, ids in paths…) and puts
    authentication first;
@@ -28,6 +30,7 @@ import re
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
+from code_police import supabase
 from code_police.paths import read_regular
 from code_police.stack import LANGUAGES, TEST_FILE
 from code_police.surface import MAX_FILE_BYTES, Route, map_surface, source_files
@@ -82,6 +85,17 @@ _ORM_MIGRATION = re.compile(r"(^|/)(migrations|alembic)/.+\.py$")  # generated b
 _GENERATED_NAME = re.compile(r"\.d\.ts$|\.min\.js$|\.stories\.\w+$|(^|[._-])generated[._-]")
 _GENERATED_HEAD = re.compile(rb"(?i)@generated|auto-?generated|do not edit")
 _SUPABASE_TYPES = re.compile(rb"export type Database = \{")  # `supabase gen types`
+# SQL migrations are the schema's history. What matters for security is the schema they leave: old versions of a
+# function or policy, dropped objects and data statements are not reviewed again.
+_SQL_HISTORY = re.compile(r"^(?P<root>(?:.*/)?(?:migrations?|migrate|drizzle))/.+\.sql$", re.IGNORECASE)
+_OBJECT = r"(table|view|function|procedure|trigger|type|policy|index|sequence|schema|extension|domain|rule)"
+_DEFINES = re.compile(r"\s*create\s+(?:or\s+replace\s+)?(?:(?:temp|temporary|unique|materialized|constraint|"
+                      rf"recursive)\s+)*{_OBJECT}\s+(?:if\s+not\s+exists\s+)?([\w.\"]+)", re.IGNORECASE)
+_DROPS = re.compile(rf"\s*drop\s+(?:materialized\s+)?{_OBJECT}\s+(?:if\s+exists\s+)?([\w.\"]+)", re.IGNORECASE)
+_ON_TABLE = re.compile(r"\bon\s+(?:table\s+)?([\w.\"]+)", re.IGNORECASE)
+_ALTER_TABLE = re.compile(r"\s*alter\s+table\s+(?:if\s+exists\s+)?(?:only\s+)?([\w.\"]+)", re.IGNORECASE)
+_DATA = re.compile(r"\s*(?:insert|update|delete|copy|select|truncate)\b", re.IGNORECASE)
+_ON_A_TABLE = {"policy", "trigger", "rule"}
 _JS_IMPORT = re.compile(r"""(?:\bfrom\s*|\bimport\s*\(?\s*|\brequire\s*\(\s*)['"]((?:\.{1,2}|@)/[^'"]+)['"]""")
 
 
@@ -96,6 +110,7 @@ class Module:
     flags: list[str] = field(default_factory=list)
     auth: bool = False
     core: bool = False
+    schema: bool = False  # SQL migrations, sized by the schema they leave
     risk: int = 0
     est_tokens: dict[str, int] = field(default_factory=dict)
 
@@ -253,6 +268,49 @@ def _score(module: Module, routes: list[Route], code: dict[str, _CodeFile]) -> N
                    + sum(_CODE_RISKS[kind][1] * n for kind, n in hits.items()))
 
 
+def _object_name(raw: str) -> str:
+    name = raw.replace('"', "").lower()
+    return name if "." in name else "public." + name
+
+
+def _current_schema(root: Path, files: list[str]) -> str:
+    """The statements that still define the schema after every migration, in order: what is left to review."""
+    current: dict[tuple[str, str, str], list[str]] = {}
+    for rel in files:
+        raw = read_regular(root / rel, MAX_FILE_BYTES) or b""
+        for statement in supabase.statements(rel, raw.decode("utf-8", "replace")):
+            text, full = statement.text, statement.text + ("\n" + statement.body if statement.body else "")
+            if _DATA.match(text):
+                continue
+            if found := _DROPS.match(text):
+                kind, name = found.group(1).lower(), _object_name(found.group(2))
+                table = _ON_TABLE.search(text, found.end()) if kind in _ON_A_TABLE else None
+                gone = {(kind, name, _object_name(table.group(1)) if table else "")} if kind in _ON_A_TABLE else {
+                    key for key in current if key[1] == name or (kind == "table" and key[2] == name)}
+                for key in gone:
+                    current.pop(key, None)
+            elif found := _DEFINES.match(text):
+                kind, name = found.group(1).lower(), _object_name(found.group(2))
+                table = _ON_TABLE.search(text, found.end()) if kind in _ON_A_TABLE else None
+                current[(kind, name, _object_name(table.group(1)) if table else "")] = [full]  # replaces the old one
+            elif found := _ALTER_TABLE.match(text):
+                current.setdefault(("table", _object_name(found.group(1)), ""), []).append(full)
+            else:  # grants, comments, settings
+                current[("other", str(len(current)), "")] = [full]
+    return "\n".join(text for texts in current.values() for text in texts)
+
+
+def _schema_module(root: Path, folder: str, files: list[str]) -> Module:
+    schema = _current_schema(root, files)
+    module = Module(f"esquema de la base: {folder} (estado vigente)", files, schema.count("\n") + 1 if schema else 0,
+                    schema=True)
+    hits = {kind: len(pattern.findall(schema.encode())) for kind, (pattern, _) in _CODE_RISKS.items()}
+    module.flags = sorted(kind for kind, n in hits.items() if n)
+    module.risk = sum(weight * min(hits[kind], 10 * _MAX_HITS) for kind, (_, weight) in _CODE_RISKS.items())
+    module.est_tokens = _estimate(module.lines)
+    return module
+
+
 def _estimate(lines: int) -> dict[str, int]:
     return {mode: lines * rate for mode, rate in TOKENS_PER_LINE.items()}
 
@@ -281,9 +339,13 @@ def plan(root: Path, mode: str = "rapido", budget: int | None = None, surface=No
         if route.file in code:  # routes in tests or examples are not the application's
             by_file.setdefault(route.file, []).append(route)
 
-    core_files = sorted(f for f in code if _CORE_NAMES.search(f) and f not in by_file)
-    assigned = set(core_files)
-    modules: list[Module] = []
+    history: dict[str, list[str]] = {}
+    for rel in sorted(code):
+        if found := _SQL_HISTORY.match(rel):
+            history.setdefault(found.group("root"), []).append(rel)
+    core_files = sorted(f for f in code if _CORE_NAMES.search(f) and f not in by_file and not _SQL_HISTORY.match(f))
+    assigned = set(core_files) | {f for files in history.values() for f in files}
+    modules: list[Module] = [_schema_module(root, folder, files) for folder, files in history.items()]
     for rel, routes in by_file.items():
         files = [rel] + [f for f in _local_imports(root, rel) if f not in assigned and f not in by_file]
         assigned.update(files)
@@ -301,7 +363,7 @@ def plan(root: Path, mode: str = "rapido", budget: int | None = None, surface=No
     core = _module("núcleo de seguridad (configuración, modelos, autenticación, permisos)", core_files, code,
                    core=True)
 
-    total_lines = sum(code[f].lines for f in assigned if f in code)
+    total_lines = core.lines + sum(m.lines for m in modules)
     rate, overhead = TOKENS_PER_LINE[mode], SESSION_OVERHEAD[mode]
     batches: list[dict] = []
     current: list[str] = [core.name]

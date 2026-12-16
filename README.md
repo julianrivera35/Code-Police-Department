@@ -138,7 +138,7 @@ Medido en una app de prueba de unas 7.700 líneas de código:
 | completo | ~450–490 K | ~30 min |
 
 El modo rápido cabe en una suscripción normal. En proyectos de más de unas 10.000 líneas, conviene revisar por módulos en varias sesiones. Para eso está `code-police plan`, que:
-- divide el proyecto en módulos, en cualquier lenguaje: por rutas del backend si las tiene y, si no (por ejemplo, una app React con Supabase), por carpetas: páginas, componentes, migraciones, funciones edge;
+- divide el proyecto en módulos, en cualquier lenguaje: por rutas del backend si las tiene y, si no (por ejemplo, una app React con Supabase), por carpetas: páginas, componentes, funciones edge. Las migraciones SQL son un solo módulo, el esquema como quedó: cuenta solo la última versión de cada tabla, política y función, no toda la historia;
 - los ordena por riesgo, con la autenticación primero;
 - estima los tokens de cada uno;
 - los agrupa en sesiones que caben en el presupuesto.
