@@ -353,15 +353,24 @@ def test_rls_mistakes_users_can_exploit_themselves(tmp_path):
     assert not has(sb10, '"app admins"')  # app_metadata only changes on the server
     assert has(sb11, "public.profiles", '"own profile"', "role, credits") and not has(sb11, "display_name")
     assert not has(sb11, "public.notes")  # authenticated may only UPDATE (body)
-    # Open sign-up (the CLI's default): "any session" is anyone who creates an account.
-    assert has(by_id(data, "SB2"), "public.posts", "basta con crear una cuenta")
+    # Open sign-up (the CLI's default): "any session" is anyone who creates an account. The file only sets
+    # the local copy, so the finding asks to confirm it in the hosted project's dashboard.
+    assert has(by_id(data, "SB2"), "public.posts", "basta con crear una cuenta", "confírmalo en el panel de Supabase")
 
 
 def test_closed_signup_keeps_any_session_as_users_only(tmp_path):
     write(tmp_path, {"supabase/config.toml": 'project_id = "x"\n\n[auth]\nenable_signup = false\n',
                      "supabase/migrations/20240101000000_init.sql": RLS_MISTAKES})
     sb2 = by_id(review(tmp_path), "SB2")
-    assert has(sb2, "public.posts", "cualquier usuario con sesión") and not has(sb2, "basta con crear una cuenta")
+    assert has(sb2, "public.posts", "cualquier usuario con sesión", "registro cerrado según la configuración local",
+               "confírmalo en el panel de Supabase") and not has(sb2, "basta con crear una cuenta")
     write(tmp_path, {"supabase/config.toml": 'project_id = "x"\n\n[auth.email]\nenable_signup = false\n\n'
                                              '[auth.external.github]\nenabled = true\n'})
     assert has(by_id(review(tmp_path), "SB2"), "basta con crear una cuenta")  # GitHub sign-in still creates accounts
+
+
+def test_without_config_any_session_points_to_the_dashboard(tmp_path):
+    write(tmp_path, {"supabase/migrations/20240101000000_init.sql": RLS_MISTAKES})
+    sb2 = by_id(review(tmp_path), "SB2")
+    assert has(sb2, "public.posts", "cualquier usuario con sesión",
+               "si el registro está abierto en el panel de Supabase")

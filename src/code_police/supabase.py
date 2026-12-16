@@ -738,6 +738,12 @@ def _target(key: tuple[str, str]) -> str:
 
 
 _WHAT = {"select": "lee", "insert": "crea filas", "update": "cambia", "delete": "borra", "all": "lee, cambia y borra"}
+# The config file sets only the local copy: a hosted project's sign-up is set in its dashboard.
+_SIGNUP_SOURCE = {
+    True: " (registro abierto según la configuración local; confírmalo en el panel de Supabase)",
+    False: " (registro cerrado según la configuración local; confírmalo en el panel de Supabase)",
+    None: " (si el registro está abierto en el panel de Supabase, equivale a cualquiera)",
+}
 
 
 def _policy_issue(policy: Policy, signup_open: bool | None = None) -> Issue | None:
@@ -757,9 +763,8 @@ def _policy_issue(policy: Policy, signup_open: bool | None = None) -> Issue | No
     open_signup = not anyone and signup_open is True
     rank = (1 if anyone or open_signup else 2) if write else (3 if anyone or open_signup else 4)
     who = ("cualquiera (sin cuenta)" if anyone else
-           "cualquiera: basta con crear una cuenta (enable_signup activo)" if open_signup else
-           "cualquier usuario con sesión" + (" (si el registro está abierto, equivale a cualquiera)"
-                                             if signup_open is None else ""))
+           ("cualquiera: basta con crear una cuenta" if open_signup else "cualquier usuario con sesión")
+           + _SIGNUP_SOURCE[signup_open])
     shown_roles = ", ".join(sorted(policy.roles)) if policy.roles else "todos (sin TO)"
     exprs = ", ".join(f"{name} {label}" for name, label in (("USING", using), ("WITH CHECK", check)) if label)
     text = (f"{_qualified(policy.table)} · política \"{_show(policy.name)}\" · {policy.command.upper()} para "

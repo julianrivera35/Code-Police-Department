@@ -140,7 +140,7 @@ Only when the stack lists `supabase`; otherwise one line covers the section: `SB
 
 - **SB1** Every table in a schema the API exposes (`public`, or `[api] schemas`) has RLS enabled, and no later migration disables it.
   *Quick check:* SB1 lines; confirm no other migration enables it (dynamic `DO`/`EXECUTE`) and the table is not revoked from `anon`.
-- **SB2** Policies do not let every row through: `USING (true)` / `WITH CHECK (true)`, `auth.uid() IS NOT NULL` or only `bucket_id = '…'` on writes; owner checks compare a column with `auth.uid()`. No `TO` clause means every role, `anon` included. "Any session" with sign-up open (`enable_signup`, on by default) is anyone: they create an account first.
+- **SB2** Policies do not let every row through: `USING (true)` / `WITH CHECK (true)`, `auth.uid() IS NOT NULL` or only `bucket_id = '…'` on writes; owner checks compare a column with `auth.uid()`. No `TO` clause means every role, `anon` included. "Any session" with sign-up open (`enable_signup`, on by default) is anyone: they create an account first. The config file sets only the local copy: a hosted project's sign-up is set in its dashboard.
   *Quick check:* SB2 lines; for SELECT, decide whether those rows are meant to be public.
 - **SB3** `SECURITY DEFINER` functions fix `search_path` (`SET search_path = ''`) and qualify names (A02, CWE-426).
   *Quick check:* SB3 lines.
