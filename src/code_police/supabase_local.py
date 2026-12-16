@@ -419,7 +419,7 @@ def apply_pending(docker: str, env: dict[str, str], container: str, pending: dic
     """The project's migrations, then its seed, inside the isolated database. Stops at the first error."""
     applied = []
     for path in pending["migrations"] + (pending["seed"] if seed else []):
-        sql = (read_regular(path, MAX_SQL_COPY) or b"").decode("utf-8", "replace")
+        sql = (read_regular(path, MAX_SQL_COPY) or b"").decode("utf-8", "replace").replace("\r\n", "\n")
         try:
             proc = subprocess.run(_psql_in(docker, container, "-v", "ON_ERROR_STOP=1"), input=sql, env=env,
                                   capture_output=True, text=True, encoding="utf-8", errors="replace",

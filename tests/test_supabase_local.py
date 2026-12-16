@@ -236,8 +236,9 @@ def test_start_runs_only_on_the_copy_with_its_own_id_and_ports(tmp_path, monkeyp
     executed = log(fakes, "docker-exec.log")
     assert executed and all(e["networks"] == [state.network] for e in executed)  # project SQL only without network
     sqls = [e["sql"] for e in log(fakes, "psql.log")]
-    seed = "insert into public.open_notes (user_id) values (null);\n"
-    assert sqls.index(MIGRATION) < sqls.index(seed)  # migrations, then the seed, as the CLI would
+    migration_at = next(i for i, sql in enumerate(sqls) if "create policy \"own\" on public.notes" in sql)
+    seed_at = next(i for i, sql in enumerate(sqls) if "values (null)" in sql)
+    assert migration_at < seed_at  # migrations, then the seed, as the CLI would
     assert "sin salida" in out and "migraciones: 1 · seed: 1" in out
     assert "extensiones pg_net · servidores externos remota|postgres_fdw · tareas programadas 1" in out
 
