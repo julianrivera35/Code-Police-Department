@@ -27,8 +27,8 @@ from code_police import (
 )
 from code_police.brief import build_brief
 from code_police.checks import CHECKS, run_checks
-from code_police.doctor import as_json_dict, check_tools
-from code_police.installer import InstallError, install_skill, uninstall_skill
+from code_police.doctor import BLOCKED_ADVICE, as_json_dict, check_tools, launcher_blocked
+from code_police.installer import InstallError, install_skill, skill_python, uninstall_skill
 from code_police.mask import mask_file
 from code_police.paths import (
     OUT_DIR,
@@ -115,11 +115,19 @@ def _cmd_uninstall(args: argparse.Namespace) -> int:
 
 def _cmd_doctor(args: argparse.Namespace) -> int:
     statuses = check_tools()
+    blocked = launcher_blocked()
     if args.json:
-        print(_dump(as_json_dict(statuses), ensure_ascii=False))
+        print(_dump({**as_json_dict(statuses), "launcher_blocked": blocked}, ensure_ascii=False))
         return 0
+    if blocked:
+        python = skill_python(Path(sys.executable), _home())
+        print(f"! code-police: Windows no deja abrir el comando `code-police` (lo bloquea la protección del equipo; "
+              f"a veces lo libera sola después de unos días). Mientras tanto, usa `{python} -I -m code_police "
+              "COMANDO`: la skill ya lo hace sola.")
     for s in statuses:
-        if s.found:
+        if s.blocked:
+            print(f"! {s.name}: está instalado, pero {BLOCKED_ADVICE}.")
+        elif s.found:
             version = f" {s.version}" if s.version else ""
             print(f"✓ {s.name}{version}")
         else:
@@ -128,7 +136,7 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
             print(f"    Instalar: {s.install}")
         if s.credit:
             print(f"    De: {s.credit}")
-    missing = [s for s in statuses if not s.found]
+    missing = [s for s in statuses if not s.found or s.blocked]
     if missing:
         print(
             "\nNinguna es obligatoria: si falta alguna, el agente hace esa revisión por su cuenta, "
@@ -227,6 +235,8 @@ def _cmd_scan(args: argparse.Namespace) -> int:
         line = f"  {icon} {name}: " + (f"{run.findings} hallazgos" if run.status == "ok" else text)
         if run.discarded_not_applicable:
             line += f" ({run.discarded_not_applicable} descartados: reglas de otro framework)"
+        if run.discarded_elsewhere:
+            line += f" ({run.discarded_elsewhere} descartados: de dependencias u otros worktrees, no de este proyecto)"
         if run.error:
             line += f" ({run.error})"
         print(line)

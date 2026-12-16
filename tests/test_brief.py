@@ -61,10 +61,16 @@ def test_brief_lists_sensitive_files_committed_to_git(tmp_path, monkeypatch, cap
     (tmp_path / ".env").write_text("SECRET_KEY=x\n")
     (tmp_path / "app.py").write_text("print(1)\n")
     (tmp_path / "dump.sql").write_text("-- data\n")
+    # SQL is code unless it is a dump: migrations are not listed, data written by pg_dump is.
+    migrations = tmp_path / "supabase" / "migrations"
+    migrations.mkdir(parents=True)
+    (migrations / "20240101000000_init.sql").write_text("create table public.notes (id bigint);\n")
+    (tmp_path / "prod.sql").write_text("SET client_encoding = 'UTF8';\nCOPY public.users (id, email) FROM stdin;\n")
     subprocess.run(["git", "-C", str(tmp_path), "add", "-f", "."], check=True)
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("PATH", os.path.dirname(shutil.which("git")))  # git only: no graphify or scanners
     assert cli.main(["brief"]) == 0
     line = next(text for text in capsys.readouterr().out.splitlines()
                 if text.startswith("Archivos sensibles versionados"))
-    assert ".env" in line and "dump.sql" in line and "app.py" not in line
+    assert ".env" in line and "dump.sql" in line and "prod.sql" in line and "app.py" not in line
+    assert "20240101000000_init.sql" not in line and "(3;" in line

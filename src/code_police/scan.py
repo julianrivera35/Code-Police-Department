@@ -30,7 +30,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from code_police import __version__, netblock, offline
-from code_police.doctor import TOOLS, tool_version
+from code_police.doctor import BLOCKED_ADVICE, TOOLS, blocked_by_system, tool_version
 from code_police.findings import Finding, count_by_severity, deduplicate, sort_findings
 from code_police.paths import (
     OUT_DIR,
@@ -40,6 +40,7 @@ from code_police.paths import (
     find_tool,
     git_env,
     is_virtualenv,
+    other_worktrees,
     out_dir,
     read_regular,
 )
@@ -76,6 +77,7 @@ class ToolRun:
     findings: int = 0
     error: str | None = None
     discarded_not_applicable: int | None = None
+    discarded_elsewhere: int | None = None  # dependencies, builds, other worktrees
 
     def to_dict(self) -> dict:
         return {k: v for k, v in asdict(self).items() if v is not None}
@@ -150,7 +152,7 @@ def _run_one(scanner: Scanner, project: Path, raw_dir: Path, timeout: int) -> tu
             except subprocess.TimeoutExpired:
                 return ToolRun("failed", version, error=f"Tardó más de {timeout} s"), []
             except OSError as exc:
-                return ToolRun("failed", version, error=str(exc)), []
+                return ToolRun("failed", version, error=BLOCKED_ADVICE if blocked_by_system(exc) else str(exc)), []
             if proc.returncode not in scanner.ok_exit_codes:
                 return ToolRun("failed", version, error=f"código {proc.returncode}: {_tail(proc.stderr)}"), []
             raw = read_regular(report, MAX_REPORT_BYTES)
@@ -223,6 +225,7 @@ def run_scan(
             runs = dict(zip([s.name for s in selected],
                             pool.map(lambda s: _run_one(s, project, new_raw, timeout), selected)))
         frameworks = detect_frameworks(project)
+        others = other_worktrees(project)
         all_findings: list[Finding] = []
         for scanner in scanners:
             if scanner.name not in runs:
@@ -230,11 +233,12 @@ def run_scan(
                 continue
             run, findings = runs[scanner.name]
             kept = [f for f in findings if not _not_applicable(f, frameworks)]
-            if len(kept) != len(findings):
-                run.discarded_not_applicable = len(findings) - len(kept)
-                run.findings = len(kept)
+            ours = [f for f in kept if not _elsewhere(f, others)]
+            run.discarded_not_applicable = (len(findings) - len(kept)) or None
+            run.discarded_elsewhere = (len(kept) - len(ours)) or None
+            run.findings = len(ours)
             result.tools[scanner.name] = run
-            all_findings.extend(kept)
+            all_findings.extend(ours)
         _triage_dependencies(all_findings, installed_python_packages(project))
         result.findings = sort_findings(deduplicate(all_findings))
 
@@ -257,6 +261,13 @@ _FRAMEWORK_RULES = {"python.django.": "django", "python.flask.": "flask", "pytho
                     "ruby.rails.": "rails", "php.laravel.": "laravel", "javascript.express.": "express",
                     "javascript.angular.": "angular", "typescript.angular.": "angular", "javascript.vue.": "vue"}
 _TEMPLATE_SUFFIXES = (".html", ".htm", ".jinja", ".jinja2", ".j2", ".njk", ".hbs", ".erb", ".twig", ".blade.php")
+
+
+def _elsewhere(finding: Finding, others: frozenset[str]) -> bool:
+    """A finding in a folder that is not the project's code: dependencies, tools and builds (OSV-Scanner has no
+    option to skip them, and Gitleaks' second pass reads every file) or another worktree of the repository."""
+    path = finding.file or ""
+    return any(part in SKIP_DIRS for part in path.split("/")[:-1]) or any(path.startswith(o + "/") for o in others)
 
 
 def _not_applicable(finding: Finding, frameworks: set[str]) -> bool:

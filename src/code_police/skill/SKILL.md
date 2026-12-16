@@ -40,7 +40,7 @@ Security review for the project in the current directory: find risks and vulnera
 
 Any other words after `/code-police` (e.g. "revisa mi tienda") are context, not a mode: use fast mode.
 
-**If `code-police` is not found**, try `~/.local/bin/code-police` and `python3 -m code_police` before anything else (an agent opened before the install may not have it on PATH yet). If none works, stop and tell the user Code Police is not installed (its README explains how): without it there is no masking, no isolated copy and no network block, so do not improvise a manual review with plain tools.
+**If `code-police` is not found or will not run** (an agent opened before the install may not have it on PATH yet; some company computers block programs without a signature: *Acceso denegado*), run each `code-police …` command as `{{CODE_POLICE_PYTHON}} -I -m code_police …`, Code Police's own Python (`-I` keeps the project's files from loading as code). If the command was blocked, tell the user once, in one line: their computer's protection blocks the `code-police` command, so you use Code Police's Python instead (the README explains it). If that does not work either, stop and tell the user Code Police is not installed (its README explains how): without it there is no masking, no isolated copy and no network block, so do not improvise a manual review with plain tools.
 
 Read the file for the chosen mode and follow it step by step; it tells you which other references to load and when:
 

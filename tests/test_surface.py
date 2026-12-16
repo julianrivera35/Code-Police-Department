@@ -169,3 +169,42 @@ def me(user=Depends(get_current_user)):
         "/users/{user_id}" in line for line in data["routes_without_guard"])  # Depends(get_db) is not auth
     assert not any("/me " in line for line in data["routes_without_guard"])
     assert "port" not in routes and routes["/items/:itemId"]["path_ids"] == ["itemId"]
+
+
+def test_routes_by_file_edge_functions_and_supabase_calls(tmp_path):
+    write(tmp_path, {
+        "supabase/functions/send-email/index.ts": (
+            "Deno.serve(async (req) => {\n  const body = await req.json()\n"
+            "  const admin = createClient(url, Deno.env.get('SUPABASE_SERVICE_ROLE_KEY'))\n"
+            "  await fetch('https://api.mail.example/send', { method: 'POST' })\n})\n"),
+        "supabase/functions/me/index.ts": ("Deno.serve(async (req) => {\n"
+                                           "  const { data } = await supabase.auth.getUser()\n})\n"),
+        "supabase/functions/_shared/cors.ts": "export const cors = {}\n",
+        "app/api/orders/[orderId]/route.ts": "export async function DELETE(req) { return db.delete() }\n",
+        "pages/api/users/index.ts": "export default function handler(req, res) { const s = getServerSession() }\n",
+        "src/routes/(app)/notes/+server.ts": "export const POST = async () => new Response()\n",
+        "server/api/items/[id].get.ts": "export default defineEventHandler(() => 1)\n",
+        "src/pages/Notes.tsx": ("import { supabase } from '@/integrations/supabase/client'\n"
+                                "const a = await supabase.from('notes').select('*')\n"
+                                "await supabase\n  .from('notes')\n  .insert({ body })\n"
+                                "await supabase.rpc('make_admin', { id })\n"
+                                "await supabase.storage.from('avatars').upload(path, file)\n"),
+        "src/lib/other.ts": "query.from('ignored').select()\n",  # not Supabase
+    })
+    data = map_surface(tmp_path).to_dict()
+    routes = {r["path"]: r for r in data["routes"]}
+    send = routes["/functions/v1/send-email"]
+    assert send["file"] == "supabase/functions/send-email/index.ts" and send["method"] == ["ALL"]
+    assert {"service_role", "outbound_http", "json_input"} <= set(send["touches"]) and not send["guards"]
+    assert routes["/functions/v1/me"]["guards"] == ["auth.getUser"]
+    assert not any("_shared" in path for path in routes)
+    assert routes["/api/orders/:orderId"]["method"] == ["DELETE"] and routes["/api/orders/:orderId"]["path_ids"]
+    assert routes["/api/users"]["guards"] == ["getServerSession"]
+    assert routes["/notes"]["method"] == ["POST"]  # the (app) route group is not part of the URL
+    assert routes["/api/items/:id"]["method"] == ["GET"]
+    assert any("/functions/v1/send-email" in line and "service_role" in line for line in data["read_first"])
+    assert data["data_access"] == [
+        "bucket avatars: upload (src/pages/Notes.tsx:7)",
+        "rpc make_admin: execute (src/pages/Notes.tsx:6)",
+        "tabla notes: insert, select (src/pages/Notes.tsx:2, src/pages/Notes.tsx:4)",
+    ]

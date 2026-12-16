@@ -115,6 +115,12 @@ TOOLS: tuple[Tool, ...] = (
 )
 
 _VERSION_RE = re.compile(r"\d+\.\d+(?:\.\d+)?")
+# Windows errors when the computer's protection (antivirus, application control) does not let a program open:
+# access denied, flagged by the antivirus, blocked by a policy.
+_BLOCKED_ERRORS = frozenset({5, 225, 226, 1260, 4551})
+BLOCKED_ADVICE = ("Windows no deja abrirlo: lo bloquea la protección del equipo (por ejemplo, el antivirus de la "
+                  "empresa), que a veces lo libera sola después de unos días. Si no, pídele a quien la administra que "
+                  "lo permita; mientras tanto, esa parte la hace el agente leyendo el código, con menos profundidad")
 
 
 @dataclass
@@ -128,17 +134,36 @@ class ToolStatus:
     modes: tuple[str, ...]
     install: str
     credit: str = ""
+    blocked: bool = False  # installed, but the computer's protection does not let it open
 
 
-def tool_version(path: str, args: tuple[str, ...]) -> str | None:
+def blocked_by_system(exc: OSError) -> bool:
+    return getattr(exc, "winerror", None) in _BLOCKED_ERRORS
+
+
+def probe_tool(path: str, args: tuple[str, ...]) -> tuple[str | None, bool]:
+    """The tool's version, and whether the computer's protection blocks it."""
     try:
         proc = subprocess.run(
             [path, *args], capture_output=True, text=True, timeout=10, check=False
         )
-    except (OSError, subprocess.TimeoutExpired):
-        return None
+    except OSError as exc:
+        return None, blocked_by_system(exc)
+    except subprocess.TimeoutExpired:
+        return None, False
     match = _VERSION_RE.search(proc.stdout + proc.stderr)
-    return match.group(0) if match else None
+    return (match.group(0) if match else None), False
+
+
+def tool_version(path: str, args: tuple[str, ...]) -> str | None:
+    return probe_tool(path, args)[0]
+
+
+def launcher_blocked() -> bool:
+    """The `code-police` command pipx created is blocked by the computer's protection: Code Police still runs as
+    `python -I -m code_police`, with the Python of its own environment."""
+    launcher = find_tool("code-police", Path.cwd())
+    return launcher is not None and probe_tool(launcher, ("--version",))[1]
 
 
 def check_tools(tools: tuple[Tool, ...] = TOOLS) -> list[ToolStatus]:
@@ -146,17 +171,19 @@ def check_tools(tools: tuple[Tool, ...] = TOOLS) -> list[ToolStatus]:
     for tool in tools:
         path = find_tool(tool.command, Path.cwd())
         install = tool.install_macos if sys.platform == "darwin" else tool.install_other
+        version, blocked = probe_tool(path, tool.version_args) if path else (None, False)
         statuses.append(
             ToolStatus(
                 name=tool.name,
                 command=tool.command,
                 found=path is not None,
-                version=tool_version(path, tool.version_args) if path else None,
+                version=version,
                 path=path,
                 purpose=tool.purpose,
                 modes=tool.modes,
                 install=install,
                 credit=tool.credit,
+                blocked=blocked,
             )
         )
     return statuses

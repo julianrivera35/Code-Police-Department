@@ -1,4 +1,6 @@
 import json
+import shutil
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -6,7 +8,10 @@ from oscompat import fake_tool, symlink
 from samples import GITLEAKS, OSV, SEMGREP, TRIVY
 
 from code_police import cli
+from code_police.paths import iter_files, other_worktrees
 from code_police.scan import run_scan
+
+GIT = shutil.which("git")  # found before the tests narrow PATH to the fake scanners
 
 # A fake scanner: writes a canned report to the path given after
 # --output / --report-path, records its arguments, and exits with a set code.
@@ -190,6 +195,34 @@ def test_same_vulnerable_package_in_two_manifests_is_one_finding(env):
     result = run_scan(project, only={"osv-scanner"})
     assert len(result.findings) == 1
     assert "También en: requirements-dev.txt" in result.findings[0].detail
+
+
+def git(root, *args):
+    subprocess.run([GIT, "-C", str(root), "-c", "user.email=t@t", "-c", "user.name=t", *args], check=True,
+                   capture_output=True)
+
+
+def test_other_worktrees_and_dependency_folders_are_not_the_project(env):
+    bin_dir, project = env
+    git(project, "init")
+    (project / "pnpm-lock.yaml").write_text("x")
+    git(project, "add", ".")
+    git(project, "commit", "-m", "x")
+    git(project, "worktree", "add", ".claude/worktrees/otra", "-b", "otra")  # where Claude Code puts them
+    git(project, "worktree", "add", "ramas/arreglo", "-b", "arreglo")
+    assert other_worktrees(project) == {".claude/worktrees/otra", "ramas/arreglo"}
+    assert [p.relative_to(project).as_posix() for p in iter_files(project)] == ["pnpm-lock.yaml"]
+
+    report = json.loads(json.dumps(OSV))
+    for path in (".claude/worktrees/otra/pnpm-lock.yaml", "ramas/arreglo/pnpm-lock.yaml",
+                 "web/node_modules/x/package-lock.json"):
+        copy = json.loads(json.dumps(OSV["results"][0]))
+        copy["source"]["path"] = path
+        report["results"].append(copy)
+    make_tool(bin_dir, "osv-scanner", report, code=1)
+    result = run_scan(project, only={"osv-scanner"})
+    assert result.tools["OSV-Scanner"].discarded_elsewhere == 3
+    assert len(result.findings) == 1 and "También en" not in result.findings[0].detail
 
 
 def test_cli_scan_compare(env, capsys, tmp_path):

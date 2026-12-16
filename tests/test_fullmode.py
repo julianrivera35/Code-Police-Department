@@ -138,6 +138,11 @@ def test_sandbox_is_outside_the_project_and_leaves_out_private_data(project, tmp
     (project / "static" / "app.css").write_text("body{}")
     (project / "datos.bin").write_bytes(b"SQLite format 3\x00renamed real database")
     (project / "clave.txt").write_text("-----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY-----\n")
+    # SQL is code (migrations go into the copy) unless it is a database dump, by name or by content.
+    (project / "migrations").mkdir()
+    (project / "migrations" / "0001_init.sql").write_text("create table notes (id bigint);\n")
+    (project / "backup-produccion.sql").write_text("insert into users values (1, 'ana@example.com');\n")
+    (project / "datos.sql").write_text("-- PostgreSQL database dump\nCOPY public.users (id) FROM stdin;\n")
     outside = tmp_path / "fuera"
     outside.mkdir()
     symlink(project / "enlace", outside)
@@ -147,8 +152,8 @@ def test_sandbox_is_outside_the_project_and_leaves_out_private_data(project, tmp
 
     assert not sandbox.is_relative_to(project)
     assert (sandbox / "server.py").is_file() and (sandbox / "static" / "app.css").is_file()
-    assert (sandbox / ".env.example").is_file()
-    for missing in (".env", "real.db", "datos.bin", "clave.txt", "enlace"):
+    assert (sandbox / ".env.example").is_file() and (sandbox / "migrations" / "0001_init.sql").is_file()
+    for missing in (".env", "real.db", "datos.bin", "clave.txt", "enlace", "backup-produccion.sql", "datos.sql"):
         assert not (sandbox / missing).exists() and not (sandbox / missing).is_symlink(), missing
     assert (sandbox / "instance").is_dir() and not any((sandbox / "instance").iterdir())
     assert (sandbox / "static" / "uploads").is_dir() and not any((sandbox / "static" / "uploads").iterdir())

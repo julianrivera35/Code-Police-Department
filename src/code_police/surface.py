@@ -6,10 +6,15 @@ Instead of reading the whole code base, the agent starts from this map:
   guard it (login, roles, CSRF exemptions) and what it touches: uploaded files,
   form/JSON input, raw SQL, outgoing HTTP requests, shell commands, templates
   rendered from strings, redirects built from input, ids in the path;
-- templates and scripts that turn off escaping (``|safe``, ``innerHTML``…).
+- templates and scripts that turn off escaping (``|safe``, ``innerHTML``…);
+- where the code talks to Supabase directly (tables, ``rpc`` functions and
+  storage buckets, with the operation): in an app without its own backend, that
+  is the surface, and its row-level security is what protects it.
 
-It is a static, best-effort reading (Python via ``ast``; JavaScript routes via
-patterns). Its job is to prioritise, never to declare something safe.
+Routes come from Python frameworks (via ``ast``), Express-style JavaScript
+(``app.get('/x')``), file-based API routes (Next.js, SvelteKit, Nuxt) and
+Supabase edge functions. It is a static, best-effort reading. Its job is to
+prioritise, never to declare something safe.
 """
 
 from __future__ import annotations
@@ -26,7 +31,7 @@ MAX_FILES = 5000
 HTTP_METHODS = ("get", "post", "put", "patch", "delete")
 STATE_CHANGING = {"POST", "PUT", "PATCH", "DELETE"}
 PRIORITY_TOUCHES = {"uploads", "raw_sql", "outbound_http", "shell", "template_from_string", "deserialization",
-                    "dynamic_code", "redirect_from_input", "archives", "bulk_import"}
+                    "dynamic_code", "redirect_from_input", "archives", "bulk_import", "service_role"}
 
 _AUTH_HINTS = re.compile(r"required|requires|auth|permission|role|admin|instructor|teacher|staff|owner|member|"
                          r"protect|guard|verified|jwt|current_user", re.IGNORECASE)
@@ -70,6 +75,32 @@ _TEMPLATE_RISKS = [
 # app.get('/x'), router.post('/x'), api.delete('/x'): any object, but the path must start with "/"
 # (app.get('port') reads a setting, it is not a route)
 _JS_ROUTE = re.compile(r"\b\w+\.(get|post|put|patch|delete|all)\s*\(\s*['\"`](/[^'\"`]*)['\"`]")
+_JS_CODE = (".js", ".ts", ".mjs", ".cjs", ".jsx", ".tsx")
+# Routes defined by where a file is: (pattern on the relative path, URL prefix).
+_FILE_ROUTES = (
+    (re.compile(r"(?:^|/)supabase/functions/(?P<path>[^/_][^/]*)/index\.[jt]s$"), "/functions/v1/"),  # edge function
+    (re.compile(r"(?:^|/)pages/api/(?P<path>.+)\.[jt]sx?$"), "/api/"),  # Next.js, pages router
+    (re.compile(r"(?:^|/)app/(?P<path>(?:.+/)?)route\.[jt]sx?$"), "/"),  # Next.js, app router
+    (re.compile(r"(?:^|/)src/routes/(?P<path>(?:.+/)?)\+server\.[jt]s$"), "/"),  # SvelteKit
+    (re.compile(r"(?:^|/)server/(?P<prefix>api|routes)/(?P<path>.+?)(?:\.(?P<verb>get|post|put|patch|delete))?"
+                r"\.[jt]s$"), "/"),  # Nuxt
+)
+_EXPORTED_VERB = re.compile(r"export\s+(?:async\s+)?(?:function\s+|const\s+)(GET|POST|PUT|PATCH|DELETE)\b")
+_FILE_GUARD = re.compile(r"\b((?:\w+\.)?\w*(?:[Aa]uth|[Ss]ession|[Pp]ermission|[Rr]ole|[Jj]wt|getUser|getClaims|"
+                         r"currentUser)\w*)\s*\(|headers\.get\(\s*['\"](Authorization)['\"]")
+_JS_TOUCHES = (
+    (re.compile(r"\bfetch\s*\(|\baxios\b"), "outbound_http"),
+    (re.compile(r"(?i)service_role"), "service_role"),  # a Supabase client that skips row-level security
+    (re.compile(r"child_process|Deno\.Command|\bexecSync\b"), "shell"),
+    (re.compile(r"\.formData\s*\(|\.upload\s*\("), "uploads"),
+    (re.compile(r"\beval\s*\(|new Function\s*\("), "dynamic_code"),
+    (re.compile(r"\.(?:json|text)\s*\(\s*\)"), "json_input"),
+)
+# Supabase from the code: supabase.from('notes').insert(…), .rpc('fn'), storage.from('avatars').upload(…).
+_DB_CALL = re.compile(r"(?P<storage>\.storage\s*)?\.from\(\s*['\"`](?P<name>[\w.-]+)['\"`]\s*\)"
+                      r"|\.rpc\(\s*['\"`](?P<rpc>[\w.]+)['\"`]")
+_TABLE_OPS = re.compile(r"\.\s*(select|insert|update|upsert|delete)\s*\(")
+_BUCKET_OPS = re.compile(r"\.\s*(upload|update|download|remove|list|move|copy|createSignedUrls?|getPublicUrl)\s*\(")
 
 
 @dataclass
@@ -98,6 +129,7 @@ class Route:
 class Surface:
     routes: list[Route] = field(default_factory=list)
     template_risks: list[dict] = field(default_factory=list)
+    data_access: list[dict] = field(default_factory=list)  # {kind, name, operation, file, line}
     files_scanned: int = 0
 
     def compact_routes(self) -> dict[str, list[str]]:
@@ -133,7 +165,21 @@ class Surface:
         without_guard = [f"{'/'.join(r.method)} {r.path} ({r.file}:{r.line})" for r in self.routes if not r.guarded]
         return {"files_scanned": self.files_scanned, "routes_total": len(routes),
                 "routes_with_auth_guard": len(routes) - len(without_guard), "routes_without_guard": without_guard,
-                "read_first": priority, "routes": routes, "template_risks": self.template_risks}
+                "read_first": priority, "routes": routes, "template_risks": self.template_risks,
+                "data_access": self.data_access_lines()}
+
+    def data_access_lines(self) -> list[str]:
+        """One line per table, rpc function or bucket the code reaches: its operations and up to three places."""
+        grouped: dict[tuple[str, str], list[dict]] = {}
+        for access in self.data_access:
+            grouped.setdefault((access["kind"], access["name"]), []).append(access)
+        lines = []
+        for (kind, name), items in sorted(grouped.items()):
+            operations = sorted({a["operation"] for a in items})
+            places = ", ".join(f"{a['file']}:{a['line']}" for a in items[:3])
+            more = f" y {len(items) - 3} más" if len(items) > 3 else ""
+            lines.append(f"{kind} {name}: {', '.join(operations)} ({places}{more})")
+        return lines
 
 
 def source_files(root: Path):
@@ -357,6 +403,48 @@ def _js_routes(rel: str, text: str) -> list[Route]:
     return routes
 
 
+def _file_route_path(prefix: str, path: str) -> str:
+    """URL of a file-based route: index and route groups dropped, [id] as :id, [...slug] as *."""
+    parts = [p for p in path.strip("/").split("/") if p and p != "index" and not re.fullmatch(r"\(.*\)", p)]
+    parts = ["*" if p.startswith("[...") or p.startswith("[[...") else
+             ":" + p.strip("[]") if p.startswith("[") else p for p in parts]
+    return prefix + "/".join(parts)
+
+
+def _file_routes(rel: str, text: str) -> list[Route]:
+    for pattern, prefix in _FILE_ROUTES:
+        match = pattern.search(rel)
+        if not match:
+            continue
+        groups = match.groupdict()
+        url = _file_route_path(prefix + (groups["prefix"] + "/" if groups.get("prefix") == "api" else ""),
+                               groups["path"])
+        verbs = sorted(set(_EXPORTED_VERB.findall(text))) or [(groups.get("verb") or "all").upper()]
+        guards = sorted({g for found in _FILE_GUARD.findall(text) for g in found if g})[:5]
+        touches = sorted({touch for touch_pattern, touch in _JS_TOUCHES if touch_pattern.search(text)})
+        ids = [p[1:] for p in url.split("/") if p.startswith(":") and _ID_PARAM.search(p[1:])]
+        line = next((text.count("\n", 0, m.start()) + 1 for m in re.finditer(r"Deno\.serve|serve\(|export", text)), 1)
+        return [Route(verbs, url, rel, line, "", guards, touches, ids)]
+    return []
+
+
+def _data_access(rel: str, text: str) -> list[dict]:
+    if "supabase" not in text.lower():
+        return []  # .from('x') of another library
+    found = []
+    for match in _DB_CALL.finditer(text):
+        after = text[match.end(): match.end() + 400]
+        if match.group("rpc"):
+            kind, name, operation = "rpc", match.group("rpc"), "execute"
+        else:
+            kind = "bucket" if match.group("storage") else "tabla"
+            op = (_BUCKET_OPS if kind == "bucket" else _TABLE_OPS).search(after)
+            name, operation = match.group("name"), op.group(1) if op else "?"
+        found.append({"kind": kind, "name": name, "operation": operation, "file": rel,
+                      "line": text.count("\n", 0, match.start()) + 1})
+    return found
+
+
 def _template_risks(rel: str, text: str) -> list[dict]:
     risks = []
     for pattern, label in _TEMPLATE_RISKS:
@@ -381,8 +469,9 @@ def map_surface(root: Path) -> Surface:
         rel = path.relative_to(root).as_posix()
         if suffix == ".py":
             surface.routes += _python_routes(rel, text)
-        elif suffix in (".js", ".ts", ".mjs", ".cjs"):
-            surface.routes += _js_routes(rel, text)
+        elif suffix in _JS_CODE:
+            surface.routes += _file_routes(rel, text) or (_js_routes(rel, text) if suffix in _JS_CODE[:4] else [])
+            surface.data_access += _data_access(rel, text)
         if suffix != ".py":
             surface.template_risks += _template_risks(rel, text)
     surface.routes.sort(key=lambda r: (r.file, r.line))

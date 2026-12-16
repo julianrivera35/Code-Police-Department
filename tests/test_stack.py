@@ -1,5 +1,7 @@
 import json
 
+import pytest
+
 from code_police import cli
 from code_police.stack import detect
 
@@ -66,6 +68,25 @@ def test_express_with_jest_script(tmp_path):
     assert st.services == ["postgresql"]
     assert st.entry_points == ["src/server.ts"]
     assert st.test_client == "supertest"
+
+
+@pytest.mark.parametrize("files, command", [
+    ({"pnpm-lock.yaml": ""}, "pnpm test"),
+    ({"yarn.lock": ""}, "yarn test"),
+    ({"bun.lock": ""}, "bun run test"),  # `bun test` would be Bun's own runner, not the script
+    ({"package-lock.json": "{}"}, "npm test"),
+    ({}, "npm test"),
+])
+def test_test_command_uses_the_projects_package_manager(tmp_path, files, command):
+    write(tmp_path, {"package.json": json.dumps({"scripts": {"test": "vitest run"}}), **files})
+    assert detect(tmp_path).test_command == command
+
+
+def test_declared_package_manager_wins_over_a_stray_lockfile(tmp_path):
+    write(tmp_path, {"package.json": json.dumps({"packageManager": "pnpm@9.12.0", "scripts": {"test": "vitest"}}),
+                     "package-lock.json": "{}"})
+    st = detect(tmp_path)
+    assert st.package_manager == "pnpm" and st.test_command == "pnpm test"
 
 
 def test_default_npm_test_script_is_ignored(tmp_path):

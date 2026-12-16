@@ -16,7 +16,7 @@ from code_police.graph import GRAPH_DIR, ensure_graph
 from code_police.paths import atomic_write, out_dir, run_git
 from code_police.planner import plan
 from code_police.redact import clean_text, one_line, safe_line
-from code_police.sandbox import is_private_name
+from code_police.sandbox import is_private_name, is_sql_dump
 from code_police.scan import FINDINGS_FILE, run_scan
 from code_police.stack import SUPABASE, Stack, detect
 from code_police.supabase import review as supabase_review
@@ -76,7 +76,7 @@ def _tracked_sensitive(project: Path) -> list[str]:
     if proc is None or proc.returncode != 0:
         return []
     names = [n for n in proc.stdout.decode("utf-8", "replace").split("\0") if n]
-    return [n for n in names if is_private_name(Path(n).name)]
+    return [n for n in names if is_private_name(Path(n).name) or is_sql_dump(project / n)]
 
 
 def _project_lines(st: Stack, project: Path) -> list[str]:
@@ -145,6 +145,10 @@ def _surface_lines(surface, out: Path) -> list[str]:
         risks = ", ".join(f"{r['file']}:{r['line']} ({r['pattern']})" for r in data["template_risks"][:MAX_RISKS])
         extra = len(data["template_risks"]) - MAX_RISKS
         lines.append(f"Plantillas o JS sin escape: {risks}" + (f" … y {extra} más" if extra > 0 else ""))
+    if data["data_access"]:
+        lines.append(f"Supabase desde el código ({len(data['data_access'])} tablas, funciones rpc o buckets; los "
+                     "protege la seguridad por filas, que revisa la sección Supabase):")
+        lines += _capped(data["data_access"], MAX_ROUTES, "`code-police surface`")
     return lines
 
 

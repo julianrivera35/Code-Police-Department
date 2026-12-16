@@ -33,6 +33,7 @@ from code_police.paths import (
     is_link,
     is_link_info,
     is_virtualenv,
+    other_worktrees,
     read_regular,
     run_dir,
 )
@@ -59,7 +60,13 @@ _EXPECTED_SKIPS = frozenset({"node_modules", ".venv", "venv", "__pycache__", ".p
 _PRIVATE_NAMES = frozenset({".envrc", ".npmrc", ".pypirc", ".netrc", "credentials.json", "master.key",
                             "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", ".git-credentials"})
 _PRIVATE_SUFFIXES = (".pem", ".key", ".p12", ".pfx", ".jks", ".keystore", ".db", ".db3", ".s3db", ".sqlite",
-                     ".sqlite3", ".sql", ".dump", ".bak", "-journal", "-wal", "-shm")
+                     ".sqlite3", ".dump", ".bak", "-journal", "-wal", "-shm")
+# A .sql file is code (migrations, schema, seed) unless it is a database dump, which may hold real data: named as
+# one, or written by pg_dump, mysqldump or SQLite's .dump.
+_DUMP_NAME = re.compile(r"dump|backup|respaldo")
+_DUMP_CONTENT = re.compile(rb"-- (?:PostgreSQL database|MySQL|MariaDB) dump|-- Dumped from database|"
+                           rb"^COPY [^\n]+ FROM stdin;|^PRAGMA foreign_keys=OFF;\s+BEGIN TRANSACTION;", re.MULTILINE)
+_DUMP_SNIFF_BYTES = 64 * 1024
 # Version-control metadata, as a folder or as a pointer file (`.git` in a worktree or submodule):
 # a command run in the copy must never reach the user's real repository.
 _VCS_NAMES = frozenset({".git", ".hg", ".svn", ".bzr", "_darcs", ".gitmodules"})
@@ -104,16 +111,24 @@ def is_private_name(name: str) -> bool:
     return lower.endswith(_PRIVATE_SUFFIXES)
 
 
+def is_sql_dump(path: Path) -> bool:
+    if path.suffix.lower() != ".sql":
+        return False
+    return bool(_DUMP_NAME.search(path.name.lower())
+                or _DUMP_CONTENT.search(read_regular(path, _DUMP_SNIFF_BYTES) or b""))
+
+
 def _is_private_content(path: Path) -> bool:
-    """SQLite files and private keys, whatever they are called; config files holding passwords or live keys."""
+    """SQLite files, database dumps and private keys, whatever they are called; config files holding passwords or
+    live keys."""
     try:
         if os.lstat(path).st_size > _SNIFF_MAX_SIZE:
             head = read_regular(path, 16) or b""
-            return head.startswith(b"SQLite format 3\x00")
+            return head.startswith(b"SQLite format 3\x00") or path.suffix.lower() == ".sql"  # that big: data
     except OSError:
         return False
     head = read_regular(path, _SNIFF_BYTES) or b""
-    if head.startswith(b"SQLite format 3\x00") or b"PRIVATE KEY-----" in head:
+    if head.startswith(b"SQLite format 3\x00") or b"PRIVATE KEY-----" in head or is_sql_dump(path):
         return True
     if path.suffix.lower() in _CONFIG_SUFFIXES:
         return bool(_SECRET_CONTENT.search(read_regular(path, _CONFIG_SNIFF_BYTES) or b""))
@@ -134,6 +149,7 @@ def _copy_tree(project: Path, dest: Path) -> dict[str, list[str]]:
                                       "not_copied": [], "links_copied": []}
     # Symlinks inside the project are recreated in the copy pointing to the copy, never to the real project.
     links: list[tuple[str, str]] = []
+    others = other_worktrees(project)  # another branch's checkout, not this project
 
     def ignore(directory: str, names: list[str]) -> set[str]:
         here = Path(directory)
@@ -141,6 +157,9 @@ def _copy_tree(project: Path, dest: Path) -> dict[str, list[str]]:
         for name in names:
             path = here / name
             rel = path.relative_to(project).as_posix()
+            if rel in others:
+                skipped.add(name)
+                continue
             try:
                 info = os.lstat(path)
             except OSError:

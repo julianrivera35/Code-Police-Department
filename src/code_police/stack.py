@@ -25,6 +25,7 @@ LANGUAGES = {
     ".py": "python", ".js": "javascript", ".mjs": "javascript", ".cjs": "javascript", ".jsx": "javascript",
     ".ts": "typescript", ".tsx": "typescript", ".php": "php", ".rb": "ruby", ".go": "go", ".java": "java",
     ".kt": "kotlin", ".cs": "csharp", ".rs": "rust", ".html": "html", ".vue": "vue", ".svelte": "svelte",
+    ".sql": "sql",
 }
 
 # Dependency name -> framework label.
@@ -64,8 +65,13 @@ _ENTRY_PATTERNS = {
 }
 # Files that start or configure the app by convention.
 _ENTRY_FILES = {"wsgi.py", "asgi.py", "manage.py", ".flaskenv", "Procfile", "server.js", "main.py"}
-_TEST_FILE = re.compile(r"(^test_.*\.py$|.*_test\.py$|.*\.(test|spec)\.(js|jsx|ts|tsx|mjs|cjs)$|.*_test\.go$)")
+TEST_FILE = re.compile(r"(^test_.*\.py$|.*_test\.py$|.*\.(test|spec)\.(js|jsx|ts|tsx|mjs|cjs)$|.*_test\.go$)")
 _REQ_NAME = re.compile(r"^\s*([A-Za-z0-9_.\-\[\]]+)")
+# How the project installs its JavaScript packages: package.json's "packageManager" ("pnpm@9.1.0"), else its
+# lockfile. `bun test` is Bun's own test runner, not the project's script.
+_LOCKFILES = (("pnpm-lock.yaml", "pnpm"), ("yarn.lock", "yarn"), ("bun.lock", "bun"), ("bun.lockb", "bun"),
+              ("package-lock.json", "npm"), ("npm-shrinkwrap.json", "npm"))
+_RUN_TEST = {"npm": "npm test", "pnpm": "pnpm test", "yarn": "yarn test", "bun": "bun run test"}
 
 
 @dataclass
@@ -77,6 +83,7 @@ class Stack:
     services: list[str] = field(default_factory=list)
     test_files: int = 0
     test_command: str | None = None
+    package_manager: str | None = None  # npm, pnpm, yarn or bun, for JavaScript projects
     entry_points: list[str] = field(default_factory=list)
     has_dockerfile: bool = False
     has_compose: bool = False
@@ -127,16 +134,30 @@ def _python_deps(root: Path) -> set[str]:
     return deps
 
 
-def _js_package(root: Path) -> tuple[set[str], str | None]:
+@dataclass
+class _JsPackage:
+    deps: set[str] = field(default_factory=set)
+    test_script: str | None = None
+    manager: str | None = None  # None: not a JavaScript project
+
+
+def _package_manager(root: Path, declared: object) -> str:
+    name = declared.split("@")[0].strip() if isinstance(declared, str) else ""
+    if name in _RUN_TEST:
+        return name
+    return next((manager for lockfile, manager in _LOCKFILES if (root / lockfile).is_file()), "npm")
+
+
+def _js_package(root: Path) -> _JsPackage:
     path = root / "package.json"
     if not path.is_file():
-        return set(), None
+        return _JsPackage()
     try:
         data = json.loads(_text(path) or "{}")
     except ValueError:
-        return set(), None
+        return _JsPackage()
     if not isinstance(data, dict):  # valid JSON, but not a package manifest ([] or "x")
-        return set(), None
+        return _JsPackage()
 
     def section(name: str) -> dict:
         value = data.get(name)
@@ -148,7 +169,7 @@ def _js_package(root: Path) -> tuple[set[str], str | None]:
         script = None
     if script and "no test specified" in script:
         script = None
-    return deps, script
+    return _JsPackage(deps, script, _package_manager(root, data.get("packageManager")))
 
 
 def _supabase_marker(root: Path, path: Path, rel: str) -> bool:
@@ -156,7 +177,7 @@ def _supabase_marker(root: Path, path: Path, rel: str) -> bool:
     if _SUPABASE_FILE.search(rel):
         return True
     if path.name == "package.json" and path.parent != root:
-        return bool(_SUPABASE_JS & _js_package(path.parent)[0])
+        return bool(_SUPABASE_JS & _js_package(path.parent).deps)
     return False
 
 
@@ -171,7 +192,7 @@ def detect_frameworks(root: Path) -> set[str]:
                               and d.name not in _SKIP and not d.name.startswith("."))[:50]
     for folder in folders:
         py = _python_deps(folder)
-        js, _ = _js_package(folder)
+        js = _js_package(folder).deps
         found |= {fw for dep, fw in PY_FRAMEWORKS.items() if dep in py}
         found |= {fw for dep, fw in JS_FRAMEWORKS.items() if dep in js}
         if (folder / "manage.py").is_file():
@@ -194,7 +215,7 @@ def detect(root: Path) -> Stack:
         if edge:
             edge_functions.add(rel[: edge.start(1)] + edge.group(1))
         lang = LANGUAGES.get(path.suffix.lower())
-        if _TEST_FILE.match(path.name):
+        if TEST_FILE.match(path.name):
             st.test_files += 1
         if lang:
             langs[lang] += 1
@@ -222,7 +243,9 @@ def detect(root: Path) -> Stack:
     st.entry_points = entry
 
     py = _python_deps(root)
-    js, js_test_script = _js_package(root)
+    package = _js_package(root)
+    js = package.deps
+    st.package_manager = package.manager
     st.frameworks += [fw for dep, fw in PY_FRAMEWORKS.items() if dep in py]
     st.frameworks += [fw for dep, fw in JS_FRAMEWORKS.items() if dep in js]
     st.test_frameworks += [t for dep, t in PY_TEST.items() if dep in py]
@@ -236,8 +259,8 @@ def detect(root: Path) -> Stack:
     st.frameworks = list(dict.fromkeys(st.frameworks))
     st.test_frameworks = list(dict.fromkeys(st.test_frameworks))
 
-    if js_test_script:
-        st.test_command = "npm test"
+    if package.test_script and package.manager:
+        st.test_command = _RUN_TEST[package.manager]
     elif "pytest" in st.test_frameworks:
         st.test_command = "python -m pytest"
     elif "django" in st.frameworks and (root / "manage.py").is_file():

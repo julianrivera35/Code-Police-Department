@@ -262,8 +262,8 @@ def supabase_root(folder: Path) -> Path | None:
 def copy_sql(source: Path, dest: Path) -> int:
     """The project's SQL under ``supabase/`` (migrations, schemas, seed) into the copy.
 
-    The sandbox leaves every ``.sql`` file out, as a possible database dump; here they are the definition of the
-    local test database, which only the CLI reads. pgTAP tests (``supabase/tests``) stay out.
+    The sandbox leaves out the ``.sql`` files that look like database dumps; here every one is part of the
+    definition of the local test database, which only the CLI reads. pgTAP tests (``supabase/tests``) stay out.
     """
     count = 0
     for path in iter_files(source, supabase.EXCLUDED_DIRS):

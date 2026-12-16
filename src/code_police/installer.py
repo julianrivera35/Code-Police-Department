@@ -6,12 +6,15 @@ Safety rules:
   never touched (unless the user passes --force to install).
 - Installs are atomic: files are copied to a temporary sibling folder first and
   swapped in at the end, so an interrupted install never leaves half a skill.
+- SKILL.md gets this environment's Python, for computers that block the
+  `code-police` launcher pipx creates (it has no signature).
 """
 
 from __future__ import annotations
 
 import json
 import shutil
+import sys
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -22,6 +25,7 @@ from code_police.platforms import Platform
 
 MARKER = ".code-police-install.json"
 SKILL_SOURCE = Path(__file__).parent / "skill"
+PYTHON_PLACEHOLDER = "{{CODE_POLICE_PYTHON}}"
 
 
 class InstallError(Exception):
@@ -39,6 +43,20 @@ def _is_ours(path: Path) -> bool:
     return (path / MARKER).is_file()
 
 
+def skill_python(executable: Path, home: Path) -> str:
+    """The Python that runs Code Police, as the skill shows it: ~ for the home folder, so no user name is in it."""
+    try:
+        return "~/" + executable.relative_to(home).as_posix()
+    except ValueError:
+        return executable.as_posix()
+
+
+def _write_python(skill: Path) -> None:
+    text = skill.read_bytes().decode("utf-8")
+    python = skill_python(Path(sys.executable or "python3"), Path.home())
+    skill.write_bytes(text.replace(PYTHON_PLACEHOLDER, python).encode("utf-8"))
+
+
 def install_skill(platform: Platform, dest: Path, *, force: bool = False) -> Result:
     if is_link(dest):
         raise InstallError(f"{dest} es un enlace simbólico; no se modifica por seguridad.")
@@ -54,6 +72,7 @@ def install_skill(platform: Platform, dest: Path, *, force: bool = False) -> Res
     try:
         staged = tmp / "skill"
         shutil.copytree(SKILL_SOURCE, staged)
+        _write_python(staged / "SKILL.md")
         (staged / MARKER).write_text(
             json.dumps({"tool": "code-police", "version": __version__, "platform": platform.key}, indent=2)
             + "\n",

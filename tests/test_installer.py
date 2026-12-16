@@ -1,11 +1,20 @@
 import json
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 from oscompat import symlink
 
 from code_police import cli
-from code_police.installer import MARKER, InstallError, install_skill, uninstall_skill
+from code_police.installer import (
+    MARKER,
+    PYTHON_PLACEHOLDER,
+    InstallError,
+    install_skill,
+    skill_python,
+    uninstall_skill,
+)
 from code_police.platforms import PLATFORMS, get_platform
 
 
@@ -24,7 +33,10 @@ def test_install_copies_skill_and_marker(tmp_path):
     result = install_skill(get_platform("claude"), dest)
 
     assert result.action == "installed"
-    assert (dest / "SKILL.md").read_text(encoding="utf-8").startswith("---\nname: code-police\n")
+    skill = (dest / "SKILL.md").read_text(encoding="utf-8")
+    assert skill.startswith("---\nname: code-police\n")
+    # Code Police's own Python, for computers that block the launcher pipx creates.
+    assert PYTHON_PLACEHOLDER not in skill and " -I -m code_police" in skill
     assert (dest / "references" / "local-only.md").is_file()
     assert (dest / "references" / "checklist.md").is_file()
     assert json.loads((dest / MARKER).read_text())["platform"] == "claude"
@@ -148,3 +160,20 @@ def test_skill_frontmatter_name_matches_folder():
     assert first_lines[0] == "---"
     assert first_lines[1] == "name: code-police"
     assert first_lines[2].startswith("description: ")
+
+
+def test_skill_python_hides_the_home_folder(tmp_path):
+    home = tmp_path / "home"
+    venv_python = home / "pipx" / "venvs" / "code-police" / "Scripts" / "python.exe"
+    assert skill_python(venv_python, home) == "~/pipx/venvs/code-police/Scripts/python.exe"
+    elsewhere = tmp_path / "opt" / "python3"
+    assert skill_python(elsewhere, home) == elsewhere.as_posix()
+
+
+def test_module_run_does_not_load_the_projects_files(tmp_path):
+    # The skill's fallback runs from the project folder: -I keeps a planted json.py from running as code.
+    (tmp_path / "json.py").write_text("open('cargado', 'w').close()\n", encoding="utf-8")
+    proc = subprocess.run([sys.executable, "-I", "-m", "code_police", "--help"], cwd=tmp_path,
+                          capture_output=True, text=True, timeout=60, check=False)
+    assert proc.returncode == 0 and "code-police" in proc.stdout
+    assert not (tmp_path / "cargado").exists()

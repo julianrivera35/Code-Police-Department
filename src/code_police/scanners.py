@@ -16,7 +16,7 @@ from code_police import offline
 from code_police.findings import SEVERITIES, Finding, normalize_severity, severity_from_cvss
 
 # Folders scanners should not walk (our own output, dependencies, builds): the same list as every other command.
-from code_police.paths import SKIP_DIRS, read_regular
+from code_police.paths import SKIP_DIRS, other_worktrees, read_regular
 
 MAX_MANIFEST_BYTES = 5_000_000
 
@@ -127,7 +127,7 @@ def _semgrep_args(project: Path, out: Path, version: str | None) -> list[str]:
     rules = offline.require_semgrep_rules()  # local copy of p/default: no registry download, no metrics
     args = ["scan", "--config", str(rules), "--metrics", "off", "--disable-version-check", "--json",
             "--output", str(out), "--quiet"]
-    for d in sorted(SKIP_DIRS):
+    for d in sorted(SKIP_DIRS | other_worktrees(project)):
         args += ["--exclude", d]
     return args + ["."]
 
@@ -181,6 +181,8 @@ def _trivy_args(project: Path, out: Path, version: str | None) -> list[str]:
             "--skip-check-update", "--offline-scan", "--config", ""]
     for d in sorted(SKIP_DIRS):
         args += ["--skip-dirs", f"**/{d}"]  # a bare name skips only the top-level folder, not app/node_modules
+    for d in sorted(other_worktrees(project)):
+        args += ["--skip-dirs", d]
     return args + ["."]
 
 

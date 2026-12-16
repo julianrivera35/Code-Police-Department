@@ -93,3 +93,58 @@ def test_planner_fixes_from_review(tmp_path):
     big = [b for b in data["batches"] if any(n in ("alpha", "beta", "gamma") for n in b["modules"])]
     assert all(len([n for n in b["modules"] if n in ("alpha", "beta", "gamma")]) == 1 for b in big[1:])
     assert data["estimated_tokens_by_sessions"] >= data["estimated_tokens_whole_project"]
+
+
+POLICY = "create policy \"own notes\" on public.notes for all using (auth.uid() = user_id);\n"
+
+
+def test_a_react_and_supabase_app_without_backend_routes_is_planned_by_folder(tmp_path):
+    write(tmp_path, {
+        "package.json": "{}",
+        "src/main.tsx": "import App from './App'\nrender(App)\n",
+        "src/App.tsx": "export default function App() { return null }\n" * 20,
+        "src/pages/Login.tsx": "export const Login = () => supabase.auth.signInWithPassword({})\n" * 30,
+        "src/pages/Notes.tsx": "supabase.from('notes').insert({ body })\n" * 40,
+        "src/components/Note.tsx": "<div dangerouslySetInnerHTML={{ __html: body }} />\n" * 10,
+        "src/integrations/supabase/client.ts": "export const supabase = createClient(url, anonKey)\n",
+        "src/integrations/supabase/types.ts": "export type Database = {\n  public: { Tables: {} }\n}\n" * 500,
+        "src/vite-env.d.ts": "/// <reference types=\"vite/client\" />\n",
+        "src/App.test.tsx": "test('x', () => {})\n" * 100,
+        "supabase/migrations/20240101000000_init.sql": "create table public.notes (id bigint);\n" + POLICY * 5,
+        "supabase/functions/send-email/index.ts": "Deno.serve(() => fetch(url))\n" * 25,
+    })
+    data = plan(tmp_path)
+    names = [m["name"] for m in data["modules"]]
+    assert data["lines_in_modules"] > 0 and data["code_files"] == 8  # no tests, generated types or .d.ts
+    assert data["core"]["files"] == ["src/integrations/supabase/client.ts"]
+    assert names[0] == "src/pages" and data["modules"][0]["auth"]  # sign-in code first
+    pages = data["modules"][0]
+    assert "direct_writes" in pages["flags"]
+    migrations = next(m for m in data["modules"] if m["name"] == "supabase/migrations")
+    assert "policies" in migrations["flags"] and migrations["risk"] > 0
+    assert "src/components" in names
+    edge = next(m for m in data["modules"] if m["name"] == "send-email")  # an edge function is a route
+    assert edge["routes"] == 1 and "outbound_http" in edge["flags"]
+    assert not any("types.ts" in f or "App.test" in f for m in data["modules"] for f in m["files"])
+
+
+def test_a_folder_too_big_for_one_review_is_split(tmp_path):
+    from code_police.planner import MODULE_MAX_LINES
+
+    third, two_thirds = MODULE_MAX_LINES // 3, MODULE_MAX_LINES * 2 // 3
+    write(tmp_path, {f"supabase/migrations/2024010{i}_m.sql": "select 1;\n" * third for i in range(5)})
+    write(tmp_path, {"src/features/billing/a.ts": "x\n" * two_thirds, "src/features/billing/b.ts": "x\n" * two_thirds,
+                     "src/features/chat/a.ts": "x\n" * 10, "src/app.ts": "x\n" * 10})
+    names = sorted(m["name"] for m in plan(tmp_path)["modules"])
+    assert names == ["src (archivos sueltos)", "src/features/billing (1/2)", "src/features/billing (2/2)",
+                     "src/features/chat", "supabase/migrations (1/2)", "supabase/migrations (2/2)"]
+
+
+def test_route_modules_are_named_by_their_feature(tmp_path):
+    from code_police.planner import _module_name
+
+    assert _module_name("apps/web/app/api/orders/[id]/route.ts") == "orders"
+    assert _module_name("services/pagos/src/server.js") == "pagos"
+    assert _module_name("supabase/functions/send-email/index.ts") == "send-email"
+    assert _module_name("app/(tienda)/carrito/+server.ts") == "carrito"
+    assert _module_name("app/auth/routes.py") == "auth" and _module_name("shop.py") == "shop"

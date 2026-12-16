@@ -248,15 +248,39 @@ def is_virtualenv(folder: Path) -> bool:
     return (folder / "pyvenv.cfg").is_file()
 
 
+def other_worktrees(root: Path) -> frozenset[str]:
+    """Other checkouts of the same git repository inside the project, as relative paths (Claude Code puts its git
+    worktrees in ``.claude/worktrees``): their files are another branch's, not the project as it is here.
+
+    Read from git's own records (``.git/worktrees/<name>/gitdir``): git is not run.
+    """
+    root = root.resolve()
+    records = real_subdir(root, ".git", "worktrees")
+    found = set()
+    for record in sorted(records.iterdir()) if records else []:
+        raw = read_regular(record / "gitdir", 4096)  # "<checkout>/.git"
+        if not raw:
+            continue
+        checkout = Path(raw.decode("utf-8", "replace").strip()).parent
+        if not checkout.is_absolute():
+            continue
+        checkout = checkout.resolve()
+        if is_inside(checkout, root) and fs_key(checkout) != fs_key(root):
+            found.add(Path(os.path.relpath(checkout, root)).as_posix())
+    return frozenset(found)
+
+
 def iter_files(root: Path, skip: frozenset[str] | set[str] = SKIP_DIRS, *, max_files: int | None = None):
     """The project's files, the same way for every command: dependency, build and output folders skipped,
-    virtualenvs recognised by their ``pyvenv.cfg`` whatever their name (``env/``, ``.venv-3.12``…),
-    symlinked folders not followed, hidden folders skipped except CI ones. Sorted, so results are stable."""
+    virtualenvs recognised by their ``pyvenv.cfg`` whatever their name (``env/``, ``.venv-3.12``…), other git
+    worktrees skipped, symlinked folders not followed, hidden folders skipped except CI ones. Sorted, so results
+    are stable."""
     count = 0
+    others = {Path(root, rel) for rel in other_worktrees(Path(root))}
     for dirpath, dirnames, filenames in os.walk(root):  # does not descend into symlinked folders
         here = Path(dirpath)
         dirnames[:] = sorted(d for d in dirnames if d not in skip and (not d.startswith(".") or d in CI_DIRS)
-                             and not is_virtualenv(here / d) and not is_link(here / d))
+                             and not is_virtualenv(here / d) and not is_link(here / d) and here / d not in others)
         for name in sorted(filenames):
             count += 1
             if max_files is not None and count > max_files:

@@ -73,6 +73,11 @@ code-police update      # una sola vez: datos de los escáneres (usa internet)
 
 Para actualizar Code Police más adelante: `git pull`, luego `pipx install --force .` y `code-police install`.
 
+**Si Windows dice *Acceso denegado* al correr `code-police`:** en computadores administrados por empresas y universidades es común que Microsoft Defender tenga activa una regla que bloquea los programas nuevos o poco conocidos (en inglés, *Block executable files from running unless they meet a prevalence, age, or trusted list criterion*). Los `.exe` que crean pipx o uv se generan en tu equipo, así que para esa regla son nuevos: puede bloquear `code-police.exe` o `semgrep.exe` aunque los permisos del archivo estén bien. Qué hacer:
+- Code Police sigue funcionando con su propio Python, que sí suele correr: `~\pipx\venvs\code-police\Scripts\python.exe -I -m code_police install`, y lo mismo con cualquier otro comando. La skill lo hace sola y te avisa, porque `code-police install` le deja escrita esa ruta.
+- `code-police doctor` te dice qué programas están bloqueados.
+- A veces el bloqueo se levanta solo después de unos días. Si no, pídele a quien administra el equipo que permita esos programas. No intentes saltarte la protección.
+
 ## Agentes de IA
 
 | Agente | Instalar | Cómo se usa | Dónde queda la skill |
@@ -133,7 +138,7 @@ Medido en una app de prueba de unas 7.700 líneas de código:
 | completo | ~450–490 K | ~30 min |
 
 El modo rápido cabe en una suscripción normal. En proyectos de más de unas 10.000 líneas, conviene revisar por módulos en varias sesiones. Para eso está `code-police plan`, que:
-- divide el proyecto en módulos;
+- divide el proyecto en módulos, en cualquier lenguaje: por rutas del backend si las tiene y, si no (por ejemplo, una app React con Supabase), por carpetas: páginas, componentes, migraciones, funciones edge;
 - los ordena por riesgo, con la autenticación primero;
 - estima los tokens de cada uno;
 - los agrupa en sesiones que caben en el presupuesto.
@@ -148,7 +153,7 @@ Normalmente los usa el agente, pero también puedes usarlos tú:
 code-police brief          # todo el material inicial en una llamada (escaneo, rutas, búsquedas)
 code-police scan           # corre los escáneres sin red y junta los hallazgos (--compare-last)
 code-police plan           # módulos, orden y costo estimado de la revisión
-code-police surface        # rutas de la app, sus protecciones y qué tocan
+code-police surface        # rutas de la app, sus protecciones, qué tocan y qué tablas de Supabase usa el código
 code-police stack          # lenguajes, frameworks, pruebas y cómo verificar el proyecto
 code-police supabase       # proyectos Supabase, sin conexión: RLS, políticas, funciones, buckets, llave service_role
 code-police supabase start|test|stop   # base Supabase local desde la copia: prueba RLS como anon y como usuario
@@ -169,7 +174,7 @@ code-police paths          # dónde quedan la copia aislada y los datos de la pr
 - **Bloqueo de red:** el bloqueo completo solo existe en macOS. En Linux y Windows cubre el código Python de la app: con apps en otros lenguajes, desactiva antes las integraciones que salen a internet (el agente te lo recuerda).
 - **Bases de datos:** las de prueba que Code Police maneja son SQLite. Con PostgreSQL o MySQL, la lógica de la app se prueba en proceso.
 - **Supabase local:** arranca solo la base de datos (sin la API de Supabase), así que las políticas se prueban directamente en Postgres, como `anon` y como un usuario de prueba. Apenas arranca, la base pasa a una red de Docker sin salida: las migraciones del proyecto se aplican ya ahí, así que no pueden llamar a internet, y desde ese momento nadie (ni tu equipo ni tu red local) puede conectarse a ella. En los primeros segundos, mientras arranca, los demás equipos de la red a la que estás conectado sí podrían verla. En ese momento está vacía (todavía no tiene nada de tu proyecto) y usa la contraseña de prueba que Supabase pone a todas las bases locales. Por eso es mejor no usarlo en redes públicas, como el wifi de un café o de un aeropuerto. Detenla con `code-police supabase stop` al terminar.
-- **Frameworks:** el soporte más completo es para backends en Python (Flask, Django, FastAPI…) y Node (Express, Fastify…).
+- **Frameworks:** las rutas se leen en backends de Python (Flask, Django, FastAPI…) y Node (Express, Fastify…), en las rutas de API de Next.js, SvelteKit y Nuxt, y en las funciones edge de Supabase. En una app sin backend propio (React con Supabase), la superficie son las tablas, funciones y buckets que el código usa directamente. El modo completo prueba mejor los backends de Python.
 
 ## Desarrollo
 
