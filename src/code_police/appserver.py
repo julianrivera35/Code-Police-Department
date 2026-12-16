@@ -15,12 +15,17 @@ Safety properties:
   (its process group on macOS and Linux, its process tree on Windows: ``procs``).
 - **No orphans.** State is saved right after the process starts, and an
   interrupted or failed start stops it.
+- **Several apps, one copy.** A monorepo's frontend and backend, or a few
+  services, run at once with a name each (``--app``), from a folder of the same
+  copy (``--dir``). Each may reach the ports of the apps Code Police already
+  started (``{PORT:name}`` in its command or ``--env``), and nothing else.
 """
 
 from __future__ import annotations
 
 import json
 import os
+import re
 import secrets
 import shutil
 import subprocess
@@ -29,7 +34,7 @@ import time
 from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 
-from code_police import netblock, netguard, procs
+from code_police import localdb, netblock, netguard, procs
 from code_police.guard import LocalOnlyError, check_address, free_local_port
 from code_police.paths import (
     OUT_DIR,
@@ -48,6 +53,11 @@ from code_police.sandbox import SANDBOX, make_sandbox
 
 STATE_FILE = "service.json"
 LOG_FILE = "service.log"
+APPS_DIR = "apps"  # one folder per app: its state and its log
+DEFAULT_APP = "app"
+_APP_NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,31}")
+# {PORT:name}: another app of the run; {DATABASE_URL}, {DB_PORT}…: the test database (`code-police database`).
+_PLACEHOLDER = re.compile(r"\{(PORT:[^}]*|DATABASE_URL|DB_HOST|DB_PORT|DB_USER|DB_PASSWORD|DB_NAME)\}")
 SESSIONS_DIR = "sessions"
 RUN_ID_VAR = "CODE_POLICE_RUN_ID"
 START_POLL_SECONDS = 0.3
@@ -75,6 +85,10 @@ class ServiceState:
     exposure_allowed: bool = False
     network: str = ""
     allowed_ports: list[int] = field(default_factory=list)  # local services the user approved (--allow-port)
+    name: str = DEFAULT_APP
+    cwd: str = ""  # folder of the copy it runs from (a monorepo's apps/web)
+    reaches: dict[str, int] = field(default_factory=dict)  # other apps of the run whose ports it may reach
+    database_port: int = 0  # the test database it may reach, if one was running when it started
 
     def save(self, base: Path) -> None:
         atomic_write(base / STATE_FILE, json.dumps(asdict(self), indent=2) + "\n")
@@ -117,23 +131,46 @@ def _is_ours(state: ServiceState) -> bool:
     return procs.start_time(state.pid) == state.started
 
 
-def stop(project: Path) -> bool:
-    base = run_dir(project)
-    try:
-        state = ServiceState.load(base)
-    except ServiceError:
-        return False
-    if _is_ours(state):
-        procs.stop_tree(state.pid, STOP_GRACE_SECONDS)
-    (base / STATE_FILE).unlink(missing_ok=True)
-    return True
+def _check_name(name: str) -> str:
+    if not _APP_NAME.fullmatch(name):
+        raise ServiceError(f"«{name[:40]}» no sirve como nombre de app: usa minúsculas, números, - y _ (máximo 32).")
+    return name
 
 
-def is_running(project: Path) -> bool:
-    try:
-        return _is_ours(ServiceState.load(run_dir(project)))
-    except ServiceError:
-        return False
+def _states(base: Path) -> list[tuple[Path, ServiceState]]:
+    """The saved state of every app of the run, with the folder it lives in (and the single app of older runs)."""
+    apps = real_subdir(base, APPS_DIR)
+    folders = [base] + (sorted(p for p in apps.iterdir() if real_subdir(apps, p.name)) if apps else [])
+    found = []
+    for folder in folders:
+        if (folder / STATE_FILE).is_file():
+            try:
+                found.append((folder, ServiceState.load(folder)))
+            except ServiceError:
+                found.append((folder, ServiceState(0, "", "", [], "", "", name=folder.name)))  # damaged: cleared
+    return found
+
+
+def running_apps(project: Path) -> dict[str, ServiceState]:
+    return {state.name: state for _, state in _states(run_dir(project)) if _is_ours(state)}
+
+
+def stop(project: Path, name: str | None = None) -> list[ServiceState]:
+    """Stop one app, or all of them: the apps that were there (running or not), so their logs can be read."""
+    stopped = []
+    for folder, state in _states(run_dir(project)):
+        if name is not None and state.name != name:
+            continue
+        if _is_ours(state):
+            procs.stop_tree(state.pid, STOP_GRACE_SECONDS)
+        (folder / STATE_FILE).unlink(missing_ok=True)
+        stopped.append(state)
+    return stopped
+
+
+def is_running(project: Path, name: str | None = None) -> bool:
+    apps = running_apps(project)
+    return bool(apps) if name is None else name in apps
 
 
 def _child_env(base: Path, extra: dict[str, str], inherit: list[str], port: str, run_id: str,
@@ -244,9 +281,36 @@ def _refuse_parent_env(sandbox: Path) -> None:
         )
 
 
-def expand(value: str, *, port: str, sandbox: Path) -> str:
-    """``{PORT}`` and ``{SANDBOX}`` placeholders in commands and ``--env`` values."""
-    return value.replace("{PORT}", port).replace("{SANDBOX}", str(sandbox))
+def expand(value: str, *, port: str, sandbox: Path, apps: dict[str, int] | None = None,
+           database: dict[str, str] | None = None) -> str:
+    """Placeholders in commands and ``--env`` values: ``{PORT}``, ``{SANDBOX}``, ``{PORT:name}`` (the port of
+    another app of the run) and the test database's ``{DATABASE_URL}``, ``{DB_PORT}``…"""
+    def replace(match: re.Match) -> str:
+        key = match.group(1)
+        if key.startswith("PORT:"):
+            name = key[5:]
+            if name not in (apps or {}):
+                raise ServiceError(f"{{PORT:{name[:40]}}}: no hay ninguna app «{name[:40]}» corriendo. Arráncala "
+                                   f"antes con `code-police serve --app {name[:40]} -- …`.")
+            return str((apps or {})[name])
+        if not database:
+            raise ServiceError(f"{{{key}}}: no hay base de prueba. Arráncala con `code-police database start "
+                               "postgres` (o mysql).")
+        return database[key]
+
+    return _PLACEHOLDER.sub(replace, value).replace("{PORT}", port).replace("{SANDBOX}", str(sandbox))
+
+
+def _workdir(sandbox: Path, folder: str | None) -> Path:
+    """The folder of the copy a command runs from: a real folder inside it, never a link or a path outside."""
+    if not folder:
+        return sandbox
+    parts = Path(folder.replace("\\", "/")).parts
+    target = None if Path(folder).is_absolute() or ".." in parts else real_subdir(sandbox, *parts)
+    if target is None:
+        raise ServiceError(f"--dir {folder[:80]}: tiene que ser una carpeta de la copia aislada, con una ruta "
+                           "relativa al proyecto (por ejemplo apps/web), sin `..` ni enlaces.")
+    return target
 
 
 @dataclass
@@ -259,20 +323,22 @@ class _Launch:
     ports: list[int]
 
 
-def _launch(base: Path, sandbox: Path, command: list[str], env: dict[str, str] | None,
-            inherit_env: list[str] | None, allow_network: bool, allow_ports: list[int] | None) -> _Launch:
+def _launch(base: Path, profile_dir: Path, sandbox: Path, command: list[str], env: dict[str, str] | None,
+            inherit_env: list[str] | None, allow_network: bool, allow_ports: list[int] | None,
+            apps: dict[str, int], database: localdb.DbState | None) -> _Launch:
     """How to run a command in the copy: clean environment, placeholders filled in, network block in front.
 
-    The block lets it reach, on this machine, only its own port, the ports the user approved, and Unix sockets
-    inside the run folder.
+    The block lets it reach, on this machine, only its own port, the ports of the other apps and of the test
+    database Code Police started for this run, the ports the user approved, and Unix sockets inside the run folder.
     """
     port = str(free_local_port())
     run_id = secrets.token_hex(8)
-    ports = sorted({int(port), *(allow_ports or [])})
-    extra = {k: expand(v, port=port, sandbox=sandbox) for k, v in (env or {}).items()}
+    ports = sorted({int(port), *apps.values(), *([database.port] if database else []), *(allow_ports or [])})
+    names = {"apps": apps, "database": database.placeholders() if database else None}
+    extra = {k: expand(v, port=port, sandbox=sandbox, **names) for k, v in (env or {}).items()}
     child_env = _child_env(base, extra, inherit_env or [], port, run_id, allow_network, ports)
-    block = [] if allow_network else netblock.prefix(base / netguard.DIR, ports=ports, unix_dir=base)
-    argv = block + [expand(arg, port=port, sandbox=sandbox) for arg in command]
+    block = [] if allow_network else netblock.prefix(profile_dir, ports=ports, unix_dir=base)
+    argv = block + [expand(arg, port=port, sandbox=sandbox, **names) for arg in command]
     return _Launch(argv, child_env, port, run_id, bool(block), ports)
 
 
@@ -287,34 +353,48 @@ def start(
     reuse_sandbox: bool = False,
     allow_network: bool = False,
     allow_ports: list[int] | None = None,
+    name: str = DEFAULT_APP,
+    cwd: str | None = None,
 ) -> ServiceState:
     check_command(command, env or {}, project)
     project = project.resolve()
     base = run_dir(project)
-    stop(project)
-    # Identities (cookie jars) from a previous run would mislead the new one.
-    sessions = real_subdir(project, OUT_DIR, SESSIONS_DIR)  # never through a symlink
-    if sessions is not None:
-        shutil.rmtree(sessions, ignore_errors=True)
+    folder = ensure_private_dir(base / APPS_DIR / _check_name(name))
+    stop(project, name)
+    others = running_apps(project)
     sandbox = base / SANDBOX
-    if not (reuse_sandbox and sandbox.is_dir()):
-        sandbox = make_sandbox(project)
+    if others:  # the other apps run from this copy: it is kept as it is
+        if not sandbox.is_dir():
+            raise ServiceError("Las otras apps de la prueba ya no tienen su copia aislada: `code-police stop` y "
+                               "arráncalas de nuevo.")
+    else:
+        # Identities (cookie jars) from a previous run would mislead the new one.
+        sessions = real_subdir(project, OUT_DIR, SESSIONS_DIR)  # never through a symlink
+        if sessions is not None:
+            shutil.rmtree(sessions, ignore_errors=True)
+        if not (reuse_sandbox and sandbox.is_dir()):
+            sandbox = make_sandbox(project)
+    workdir = _workdir(sandbox, cwd)
     _refuse_parent_env(sandbox)
-    launch = _launch(base, sandbox, command, env, inherit_env, allow_network, allow_ports)
-    log_path = base / LOG_FILE
+    reaches = {other: state.port for other, state in others.items() if state.port}
+    database = localdb.running(project)
+    launch = _launch(base, folder, sandbox, command, env, inherit_env, allow_network, allow_ports, reaches, database)
+    log_path = folder / LOG_FILE
 
     flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
     log_fd = os.open(log_path, flags, 0o600)
     try:
-        proc = subprocess.Popen(launch.argv, cwd=sandbox, env=launch.env, stdout=log_fd, stderr=subprocess.STDOUT,
+        proc = subprocess.Popen(launch.argv, cwd=workdir, env=launch.env, stdout=log_fd, stderr=subprocess.STDOUT,
                                 stdin=subprocess.DEVNULL, **procs.POPEN_OPTIONS)
     except OSError as exc:
         raise ServiceError(f"No se pudo arrancar la app: {exc}") from None
     finally:
         os.close(log_fd)
 
-    state = ServiceState(proc.pid, procs.start_time(proc.pid), launch.run_id, launch.argv, str(sandbox), str(log_path))
-    state.save(base)
+    state = ServiceState(proc.pid, procs.start_time(proc.pid), launch.run_id, launch.argv, str(sandbox), str(log_path),
+                         name=name, cwd=workdir.relative_to(sandbox).as_posix() if workdir != sandbox else "",
+                         reaches=reaches, database_port=database.port if database else 0)
+    state.save(folder)
     try:
         found = _wait_for_listeners(proc, timeout, log_path)
         if _DEBUGGER_ACTIVE in (read_regular(log_path, 200_000) or b"").decode("utf-8", "replace"):
@@ -336,9 +416,9 @@ def start(
         state.exposure_allowed = allow_all_interfaces
         state.network = netguard.status(base, launch.run_id, allow_network, launch.system_block)
         state.allowed_ports = sorted(set(allow_ports or []))
-        state.save(base)
+        state.save(folder)
     except BaseException:
-        stop(project)
+        stop(project, name)
         raise
     return state
 
@@ -355,9 +435,17 @@ def _wait_for_listeners(proc: subprocess.Popen, timeout: float, log_path: Path) 
     raise ServiceError(f"La app no abrió ningún puerto en {timeout:.0f} s.\n{_log_tail(log_path)}")
 
 
-def verify_running(project: Path) -> ServiceState:
-    """The app Code Police started is alive, still owns its exact address and is not exposed."""
-    state = ServiceState.load(run_dir(project))
+def verify_running(project: Path, name: str | None = None) -> ServiceState:
+    """The app Code Police started (the only one, or the one named) is alive, still owns its exact address and is
+    not exposed."""
+    states = {state.name: state for _, state in _states(run_dir(project))}
+    if not states:
+        raise ServiceError("No hay ninguna app corriendo. Iníciala con `code-police serve -- COMANDO`.")
+    if name is None and len(states) > 1:
+        raise ServiceError(f"Hay varias apps en la prueba ({', '.join(sorted(states))}): elige una con --app NOMBRE.")
+    state = states.get(name) if name is not None else next(iter(states.values()))
+    if state is None:
+        raise ServiceError(f"No hay ninguna app «{name}» en la prueba (hay: {', '.join(sorted(states))}).")
     if not _is_ours(state):
         raise ServiceError("La app que Code Police inició ya no está corriendo.")
     found = procs.listeners(state.pid)
@@ -366,7 +454,7 @@ def verify_running(project: Path) -> ServiceState:
                            "no se envía nada.")
     exposed = _exposed(found)
     if exposed and not state.exposure_allowed:
-        stop(project)
+        stop(project, state.name)
         raise ServiceError("La app empezó a escuchar en todas las interfaces (" + ", ".join(exposed) +
                            "); se detiene la prueba.")
     return state
@@ -392,6 +480,7 @@ def prepare(
     timeout: float = 600.0,
     allow_network: bool = False,
     allow_ports: list[int] | None = None,
+    cwd: str | None = None,
 ) -> tuple[int, list[str], str]:
     """Run a setup command (migrations, seed, scripts) inside the sandbox copy.
 
@@ -407,9 +496,11 @@ def prepare(
     if not sandbox.is_dir():
         raise ServiceError("No hay copia aislada todavía: ejecuta `code-police sandbox` primero.")
     _refuse_parent_env(sandbox)
-    launch = _launch(base, sandbox, command, env, inherit_env, allow_network, allow_ports)
+    apps = {name: state.port for name, state in running_apps(project).items() if state.port}
+    launch = _launch(base, base / netguard.DIR, sandbox, command, env, inherit_env, allow_network, allow_ports, apps,
+                     localdb.running(project))
     try:
-        proc = subprocess.Popen(launch.argv, cwd=sandbox, env=launch.env, stdout=subprocess.PIPE,
+        proc = subprocess.Popen(launch.argv, cwd=_workdir(sandbox, cwd), env=launch.env, stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE, stdin=subprocess.DEVNULL,
                                 **procs.POPEN_OPTIONS)  # its own process group: a timeout stops what it started
     except OSError as exc:

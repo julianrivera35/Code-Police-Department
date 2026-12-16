@@ -208,3 +208,51 @@ def test_routes_by_file_edge_functions_and_supabase_calls(tmp_path):
         "rpc make_admin: execute (src/pages/Notes.tsx:6)",
         "tabla notes: insert, select (src/pages/Notes.tsx:2, src/pages/Notes.tsx:4)",
     ]
+
+
+def test_next_server_actions_and_sql_built_from_input(tmp_path):
+    write(tmp_path, {
+        "app/dashboard/actions.ts": ('// acciones del panel\n"use server"\n'
+                                     "export async function borrarCuenta(userId: string) {\n"
+                                     "  await db.query(`delete from users where id = ${userId}`)\n}\n"
+                                     "export const renombrar = async (id, nombre) => {\n"
+                                     "  const { user } = await auth()\n"
+                                     "  await db.query('update t set n = $1 where id = $2', [nombre, id])\n}\n"),
+        "app/notas/page.tsx": ("export default function Page() {\n"
+                               "  async function guardar(formData) {\n    'use server'\n    await save(formData)\n  }\n"
+                               "  return <form action={guardar} />\n}\n"),
+        "app/otra/page.tsx": "export async function noEsAccion() { return 1 }\n",
+        "server.js": ("app.post('/a/:id', (req, res) => db.query('select * from t where id = ' + req.params.id))\n"
+                      "app.get('/b', (req, res) => res.send(1))\n"),
+    })
+    data = map_surface(tmp_path).to_dict()
+    routes = {r["path"]: r for r in data["routes"]}
+    borrar = routes["(acción de servidor) borrarCuenta"]
+    assert borrar["method"] == ["POST"] and borrar["line"] == 3 and borrar["path_ids"] == ["userId"]
+    assert "raw_sql" in borrar["touches"] and borrar["unguarded_write"]
+    renombrar = routes["(acción de servidor) renombrar"]
+    assert renombrar["guards"] == ["auth"] and "raw_sql" not in renombrar["touches"]  # parameters, not built
+    assert routes["(acción de servidor) guardar"]["file"] == "app/notas/page.tsx"
+    assert not any("noEsAccion" in path for path in routes)
+    assert "raw_sql" in routes["/a/:id"]["touches"] and not routes["/b"]["touches"]  # each route its own body
+    assert any("borrarCuenta" in line and "raw_sql" in line for line in data["read_first"])
+
+
+def test_next_middleware_that_checks_the_session_guards_the_routes_it_matches(tmp_path):
+    write(tmp_path, {
+        "apps/web/src/middleware.ts": ("export function middleware(req) {\n"
+                                       "  if (!req.cookies.get('session')) return NextResponse.redirect('/login')\n}\n"
+                                       "export const config = { matcher: ['/api/admin/:path*', '/dashboard'] }\n"),
+        "apps/web/src/app/api/admin/users/[id]/route.ts": "export async function DELETE() {}\n",
+        "apps/web/src/app/api/public/route.ts": "export async function GET() {}\n",
+        "apps/otra/app/api/admin/route.ts": "export async function POST() {}\n",  # another app: not its middleware
+        "apps/i18n/middleware.ts": "export function middleware(req) { return rewrite(req, 'es') }\n",
+        "apps/i18n/app/api/x/route.ts": "export async function POST() {}\n",
+    })
+    routes = {r.file: r for r in map_surface(tmp_path).routes}
+    assert routes["apps/web/src/app/api/admin/users/[id]/route.ts"].guards == [
+        "middleware auth (apps/web/src/middleware.ts)"]
+    assert routes["apps/web/src/app/api/admin/users/[id]/route.ts"].guarded
+    assert not routes["apps/web/src/app/api/public/route.ts"].guards  # outside the matcher
+    assert not routes["apps/otra/app/api/admin/route.ts"].guards
+    assert not routes["apps/i18n/app/api/x/route.ts"].guards  # that middleware does not check a session

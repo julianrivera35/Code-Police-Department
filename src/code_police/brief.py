@@ -81,7 +81,10 @@ def _tracked_sensitive(project: Path) -> list[str]:
 
 def _project_lines(st: Stack, project: Path) -> list[str]:
     langs = ", ".join(f"{k} ({v})" for k, v in st.languages.items()) or "ninguno reconocido"
+    packages = [f"{rel} ({', '.join(fws)})" if fws else rel for rel, fws in st.packages.items()]
     lines = [f"Lenguajes: {langs} · Frameworks: {', '.join(st.frameworks) or 'ninguno'}",
+             *([f"Paquetes o servicios ({len(packages)}): {', '.join(packages[:MAX_TRACKED])}"
+                + (" …" if len(packages) > MAX_TRACKED else "")] if packages else []),
              f"Pruebas: {st.test_files} archivos" + (f" · comando: {st.test_command}" if st.test_command else "")]
     if st.entry_points:
         lines.append(f"Entrada: {', '.join(st.entry_points)}")

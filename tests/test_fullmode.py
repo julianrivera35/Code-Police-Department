@@ -329,7 +329,7 @@ def test_stop_deletes_test_cookies(project):
     assert any(sessions.iterdir())
     out = cp(project, "stop").stdout
     assert "Cookies de prueba borradas" in out and not sessions.exists()
-    assert "No se registraron intentos" in out
+    assert "app: no se registraron intentos" in out
 
 
 NATIVE_CONNECT = (
@@ -838,3 +838,68 @@ def test_db_query_is_read_only_and_masked_and_diff_has_a_summary(project):
         c.execute("INSERT INTO users VALUES (2, 'b@example.com', 'x', 'y')")
     summary = json.loads(cp(project, "db", "diff", "app.db", "--summary").stdout)
     assert summary["changes"]["users"]["added_total"] == 1 and "added" not in summary["changes"]["users"]
+
+
+# --- Several apps at once (a monorepo's frontend and backend, microservices) -------------------------------------
+
+WEB = textwrap.dedent(
+    """
+    import os, urllib.request
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    class H(BaseHTTPRequestHandler):
+        def do_GET(self):
+            url = os.environ["API_URL"] + "/port" if self.path == "/api" else os.environ["OTHER_URL"]
+            try:
+                body = urllib.request.urlopen(url, timeout=3).read()
+            except Exception as exc:
+                body = str(exc).encode()
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *a):
+            pass
+
+    HTTPServer(("127.0.0.1", int(os.environ["PORT"])), H).serve_forever()
+    """
+)
+
+
+def test_several_apps_run_together_and_reach_only_each_other(project):
+    (project / "apps" / "web").mkdir(parents=True)
+    (project / "apps" / "web" / "web.py").write_text(WEB)
+    other = socket.socket()  # a local service nobody approved
+    other.bind(("127.0.0.1", 0))
+    other.listen()
+    try:
+        api = json.loads(cp(project, "serve", "--app", "api", "--", sys.executable, "server.py").stdout)
+        api_port = api["address"].rsplit(":", 1)[1]
+        web = json.loads(cp(project, "serve", "--app", "web", "--dir", "apps/web",
+                            "--env", "API_URL=http://127.0.0.1:{PORT:api}",
+                            "--env", f"OTHER_URL=http://127.0.0.1:{other.getsockname()[1]}/",
+                            "--", sys.executable, "web.py").stdout)
+        assert web["dir"] == "apps/web" and web["reaches_apps"] == {"api": int(api_port)}
+        assert [a["app"] for a in json.loads(cp(project, "apps").stdout)["apps"]] == ["api", "web"]
+
+        unnamed = cp(project, "http", "GET", "/", check=False)
+        assert unnamed.returncode == 2 and "varias apps" in unnamed.stderr
+        assert http(project, "GET", "/api", "--app", "web")["untrusted_body"] == api_port  # web reached the API
+        assert "Code Police bloqueó" in http(project, "GET", "/otro", "--app", "web")["untrusted_body"]
+        assert http(project, "GET", "/port", "--app", "api")["untrusted_body"] == api_port
+
+        assert "App detenida: web." in cp(project, "stop", "--app", "web").stdout
+        assert [a["app"] for a in json.loads(cp(project, "apps").stdout)["apps"]] == ["api"]
+        assert http(project, "GET", "/port")["untrusted_body"] == api_port  # one app left: no --app needed
+    finally:
+        other.close()
+        cp(project, "stop", check=False)
+    assert json.loads(cp(project, "apps").stdout)["apps"] == []
+
+
+def test_app_names_folders_and_ports_of_other_apps_are_checked(project):
+    for args, message in ((["--app", "Mi App"], "nombre de app"), (["--dir", "../fuera"], "--dir"),
+                          (["--dir", "no-existe"], "--dir"), (["--env", "X={PORT:nadie}"], "nadie")):
+        out = cp(project, "serve", *args, "--", sys.executable, "server.py", check=False)
+        assert out.returncode == 2 and message in out.stderr, out.stderr
+    assert json.loads(cp(project, "apps").stdout)["apps"] == []

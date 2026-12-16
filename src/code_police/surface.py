@@ -95,7 +95,24 @@ _JS_TOUCHES = (
     (re.compile(r"\.formData\s*\(|\.upload\s*\("), "uploads"),
     (re.compile(r"\beval\s*\(|new Function\s*\("), "dynamic_code"),
     (re.compile(r"\.(?:json|text)\s*\(\s*\)"), "json_input"),
+    # SQL built with the input: a template with ${…} or a string joined with +.
+    (re.compile(r"(?:\.(?:query|execute|raw|unsafe)|\$(?:query|execute)RawUnsafe)\s*\(\s*(?:`[^`]*\$\{|"
+                r"['\"][^'\"]*['\"]\s*\+)"), "raw_sql"),
 )
+# Next.js Server Actions: functions the browser can call with a POST, in a "use server" file or with the
+# directive as their first line.
+_USE_SERVER_FILE = re.compile(r"\A\s*(?:(?://[^\n]*|/\*.*?\*/)\s*)*['\"]use server['\"]", re.DOTALL)
+_EXPORTED_ACTION = re.compile(r"export\s+(?:default\s+)?(?:async\s+function\s+(\w+)\s*\(([^)]*)\)|"
+                              r"const\s+(\w+)\s*=\s*async\s*\(([^)]*)\))")
+_INLINE_ACTION = re.compile(r"(?:async\s+function\s+(\w+)\s*\(([^)]*)\)|const\s+(\w+)\s*=\s*async\s*\(([^)]*)\)\s*=>)"
+                            r"\s*\{\s*['\"]use server['\"]")
+_ACTION_BODY = 1500
+# Next.js middleware (proxy.ts since Next 16) runs before the routes its `matcher` names: when it checks the session,
+# it guards them.
+_NEXT_MIDDLEWARE = re.compile(r"(?:^|/)(?:middleware|proxy)\.[jt]s$")
+_NEXT_ROUTE = re.compile(r"(?:^|/)(?:pages/api/.+|app/(?:.+/)?route)\.[jt]sx?$")
+_MIDDLEWARE_AUTH = re.compile(r"(?i)auth|session|token|login|cookies\.get|status:\s*40[13]")
+_MATCHER = re.compile(r"matcher\s*:\s*(\[[^\]]*\]|['\"`][^'\"`]*['\"`])")
 # Supabase from the code: supabase.from('notes').insert(…), .rpc('fn'), storage.from('avatars').upload(…).
 _DB_CALL = re.compile(r"(?P<storage>\.storage\s*)?\.from\(\s*['\"`](?P<name>[\w.-]+)['\"`]\s*\)"
                       r"|\.rpc\(\s*['\"`](?P<rpc>[\w.]+)['\"`]")
@@ -392,14 +409,17 @@ def _python_routes(rel: str, text: str) -> list[Route]:
 
 def _js_routes(rel: str, text: str) -> list[Route]:
     routes = []
-    for match in _JS_ROUTE.finditer(text):
+    matches = list(_JS_ROUTE.finditer(text))
+    for i, match in enumerate(matches):
         line = text.count("\n", 0, match.start()) + 1
         verb, path = match.group(1).upper(), match.group(2)
         snippet = text[match.end(): match.end() + 300]
         guards = sorted(set(re.findall(r"\b(\w*(?:auth|login|require|permission|role)\w*)\b", snippet,
                                        re.IGNORECASE)))
         ids = [p for p in re.findall(r":(\w+)", path) if _ID_PARAM.search(p)]
-        routes.append(Route(["ALL"] if verb == "ALL" else [verb], path, rel, line, "", guards, [], ids))
+        end = matches[i + 1].start() if i + 1 < len(matches) else len(text)  # up to the next route
+        touches = _js_touches(text[match.end(): min(end, match.end() + _ACTION_BODY)])
+        routes.append(Route(["ALL"] if verb == "ALL" else [verb], path, rel, line, "", guards, touches, ids))
     return routes
 
 
@@ -420,12 +440,33 @@ def _file_routes(rel: str, text: str) -> list[Route]:
         url = _file_route_path(prefix + (groups["prefix"] + "/" if groups.get("prefix") == "api" else ""),
                                groups["path"])
         verbs = sorted(set(_EXPORTED_VERB.findall(text))) or [(groups.get("verb") or "all").upper()]
-        guards = sorted({g for found in _FILE_GUARD.findall(text) for g in found if g})[:5]
-        touches = sorted({touch for touch_pattern, touch in _JS_TOUCHES if touch_pattern.search(text)})
+        guards, touches = _file_guards(text), _js_touches(text)
         ids = [p[1:] for p in url.split("/") if p.startswith(":") and _ID_PARAM.search(p[1:])]
         line = next((text.count("\n", 0, m.start()) + 1 for m in re.finditer(r"Deno\.serve|serve\(|export", text)), 1)
         return [Route(verbs, url, rel, line, "", guards, touches, ids)]
     return []
+
+
+def _js_touches(text: str) -> list[str]:
+    return sorted({touch for pattern, touch in _JS_TOUCHES if pattern.search(text)})
+
+
+def _file_guards(text: str) -> list[str]:
+    return sorted({g for found in _FILE_GUARD.findall(text) for g in found if g})[:5]
+
+
+def _server_actions(rel: str, text: str) -> list[Route]:
+    pattern = _EXPORTED_ACTION if _USE_SERVER_FILE.match(text) else _INLINE_ACTION
+    actions = []
+    for match in pattern.finditer(text):
+        name = match.group(1) or match.group(3)
+        params = re.findall(r"\b([A-Za-z_]\w*)\b", (match.group(2) or match.group(4) or "").split("=")[0])
+        body = text[match.start(): match.start() + _ACTION_BODY]
+        body = body[:body.find("\nexport ", 1)] if "\nexport " in body[1:] else body
+        ids = list(dict.fromkeys(p for p in params if _ID_PARAM.search(p)))
+        actions.append(Route(["POST"], f"(acción de servidor) {name}", rel, text.count("\n", 0, match.start()) + 1,
+                             name, _file_guards(body), _js_touches(body), ids))
+    return actions
 
 
 def _data_access(rel: str, text: str) -> list[dict]:
@@ -453,9 +494,36 @@ def _template_risks(rel: str, text: str) -> list[dict]:
     return risks
 
 
+def _matches(pattern: str, path: str) -> bool:
+    """A middleware matcher (path-to-regexp: /dashboard/:path*, or a regular expression) against a route path."""
+    regex = re.sub(r":\w+\*", ".*", pattern)
+    regex = re.sub(r":\w+\+", ".+", regex)
+    regex = re.sub(r":\w+\?", "[^/]*", regex)
+    regex = re.sub(r":\w+", "[^/]+", regex)
+    sample = re.sub(r":\w+", "1", path).replace("*", "x")
+    try:
+        return re.fullmatch(regex + "/?", sample) is not None
+    except re.error:
+        return True  # a matcher we cannot read: it may cover the route, the guard is listed for the agent to check
+
+
+def _apply_middleware(routes: list[Route], rel: str, text: str) -> None:
+    if not _MIDDLEWARE_AUTH.search(text):
+        return  # redirects, headers or languages: not a session check
+    folder = rel.rpartition("/")[0]
+    app_root = folder.rpartition("/")[0] if folder == "src" or folder.endswith("/src") else folder  # src/middleware.ts
+    found = _MATCHER.search(text)
+    matchers = re.findall(r"['\"`]([^'\"`]+)['\"`]", found.group(1)) if found else []
+    for route in routes:
+        inside = not app_root or route.file.startswith(app_root + "/")
+        if inside and _NEXT_ROUTE.search(route.file) and (not found or any(_matches(m, route.path) for m in matchers)):
+            route.guards.append(f"middleware auth ({rel})")
+
+
 def map_surface(root: Path) -> Surface:
     root = root.resolve()
     surface = Surface()
+    middlewares: dict[str, str] = {}
     for path in source_files(root):
         suffix = path.suffix.lower()
         if suffix not in (".py", ".js", ".ts", ".mjs", ".cjs", ".html", ".htm", ".jinja", ".jinja2", ".j2",
@@ -471,8 +539,13 @@ def map_surface(root: Path) -> Surface:
             surface.routes += _python_routes(rel, text)
         elif suffix in _JS_CODE:
             surface.routes += _file_routes(rel, text) or (_js_routes(rel, text) if suffix in _JS_CODE[:4] else [])
+            surface.routes += _server_actions(rel, text)
             surface.data_access += _data_access(rel, text)
+            if _NEXT_MIDDLEWARE.search(rel):
+                middlewares[rel] = text
         if suffix != ".py":
             surface.template_risks += _template_risks(rel, text)
+    for rel, text in middlewares.items():
+        _apply_middleware(surface.routes, rel, text)
     surface.routes.sort(key=lambda r: (r.file, r.line))
     return surface

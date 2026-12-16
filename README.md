@@ -50,7 +50,7 @@ Revisa, entre otras cosas:
   | [OSV-Scanner](https://github.com/google/osv-scanner) | dependencias vulnerables | `brew install osv-scanner` |
   | [Trivy](https://github.com/aquasecurity/trivy) | configuración insegura (Docker, infraestructura) | `brew install trivy` |
   | [graphify](https://github.com/Graphify-Labs/graphify) (opcional) | mapa del código, útil en proyectos grandes | `uv tool install graphifyy` |
-  | [Supabase CLI](https://github.com/supabase/cli) y Docker (opcionales) | proyectos Supabase: base local para probar las políticas RLS en el modo completo | `brew install supabase/tap/supabase` y Docker Desktop |
+  | [Supabase CLI](https://github.com/supabase/cli) y Docker (opcionales) | modo completo: base Supabase local para probar las políticas RLS, y bases de prueba PostgreSQL o MySQL (estas solo necesitan Docker) | `brew install supabase/tap/supabase` y Docker Desktop |
 
   `code-police doctor` te dice cuáles faltan y cómo instalarlos en tu sistema.
 
@@ -164,17 +164,20 @@ code-police sandbox        # crea la copia aislada (--keep para conservar datos 
 code-police serve -- python app.py   # arranca la app en la copia, solo en 127.0.0.1
 code-police http POST /ruta --as alice --csrf-from /form --data a=1   # petición vigilada, con evidencia
 code-police db snapshot|diff|restore|query app.db   # bases SQLite de prueba en la copia
-code-police stop           # detiene la app y borra las cookies de prueba
+code-police database start postgres   # base de prueba aislada (o mysql), para las apps del modo completo
+code-police apps           # apps que Code Police tiene corriendo
+code-police stop           # detiene las apps y la base de prueba, y borra las cookies de prueba
 code-police paths          # dónde quedan la copia aislada y los datos de la prueba
 ```
 
 ## Límites conocidos
 
-- **Docker y navegador:** el nivel 3 (Docker) y las pruebas en el navegador todavía no existen. Los hallazgos que los necesitan quedan como *posibles*.
+- **Docker y navegador:** el nivel 3 (correr el proyecto con su propio Docker o docker compose, con servicios como Redis o colas) y las pruebas en el navegador todavía no existen. Los hallazgos que los necesitan quedan como *posibles*.
 - **Bloqueo de red:** el bloqueo completo solo existe en macOS. En Linux y Windows cubre el código Python de la app: con apps en otros lenguajes, desactiva antes las integraciones que salen a internet (el agente te lo recuerda).
-- **Bases de datos:** las de prueba que Code Police maneja son SQLite. Con PostgreSQL o MySQL, la lógica de la app se prueba en proceso.
+- **Bases de datos:** en el modo completo, Code Police usa bases SQLite de prueba o levanta una PostgreSQL o MySQL de prueba en Docker (`code-police database`). Esa base no tiene salida a internet, solo se alcanza desde este equipo y sus datos se borran al detenerla. Para PostgreSQL y MySQL todavía no hay copias instantáneas para restaurar los datos después de un ataque.
 - **Supabase local:** arranca solo la base de datos (sin la API de Supabase), así que las políticas se prueban directamente en Postgres, como `anon` y como un usuario de prueba. Apenas arranca, la base pasa a una red de Docker sin salida: las migraciones del proyecto se aplican ya ahí, así que no pueden llamar a internet, y desde ese momento nadie (ni tu equipo ni tu red local) puede conectarse a ella. En los primeros segundos, mientras arranca, los demás equipos de la red a la que estás conectado sí podrían verla. En ese momento está vacía (todavía no tiene nada de tu proyecto) y usa la contraseña de prueba que Supabase pone a todas las bases locales. Por eso es mejor no usarlo en redes públicas, como el wifi de un café o de un aeropuerto. Detenla con `code-police supabase stop` al terminar.
-- **Frameworks:** las rutas se leen en backends de Python (Flask, Django, FastAPI…) y Node (Express, Fastify…), en las rutas de API de Next.js, SvelteKit y Nuxt, y en las funciones edge de Supabase. En una app sin backend propio (React con Supabase), la superficie son las tablas, funciones y buckets que el código usa directamente. El modo completo prueba mejor los backends de Python.
+- **Frameworks:** las rutas se leen en backends de Python (Flask, Django, FastAPI…) y Node (Express, Fastify…), en las rutas de API y las Server Actions de Next.js (con su `middleware.ts` como protección), en SvelteKit y Nuxt, y en las funciones edge de Supabase. En una app sin backend propio (React con Supabase), la superficie son las tablas, funciones y buckets que el código usa directamente. Las rutas de servicios en Go, Java, Ruby o PHP todavía no se leen: el agente las revisa leyendo el código. El modo completo prueba mejor los backends de Python.
+- **Monorepos y microservicios:** cada app, paquete o servicio se reconoce por su propio `package.json` o `pyproject.toml`, hasta cuatro carpetas abajo. El modo completo levanta varias a la vez (`code-police serve --app`), y cada una solo alcanza a las otras y a la base de prueba.
 
 ## Desarrollo
 
@@ -200,7 +203,10 @@ Code Police se apoya en el trabajo de otros proyectos. **No los incluye ni los r
 | [graphify](https://github.com/Graphify-Labs/graphify) | Graphify Labs | Apache-2.0 | mapa del código en proyectos grandes (opcional) |
 | [ripgrep](https://github.com/BurntSushi/ripgrep) | Andrew Gallant | MIT o Unlicense | lo usa graphify para comprobar llamadas (opcional) |
 | [Supabase CLI](https://github.com/supabase/cli) | Supabase, Inc. y colaboradores | MIT | base Supabase local para probar las políticas RLS (opcional, modo completo) |
-| [Docker](https://www.docker.com) | Docker, Inc. | — | corre esa base local (opcional) |
+| [Docker](https://www.docker.com) | Docker, Inc. | — | corre esa base local y las bases de prueba (opcional) |
+| [PostgreSQL](https://www.postgresql.org) | PostgreSQL Global Development Group | PostgreSQL License | base de prueba del modo completo (imagen oficial, se descarga con tu permiso) |
+| [MySQL](https://www.mysql.com) | Oracle | GPL-2.0 | base de prueba del modo completo (imagen oficial, se descarga con tu permiso) |
+| [HAProxy](https://www.haproxy.org) | Willy Tarreau y colaboradores | GPL-2.0 | relevo que deja alcanzar la base de prueba solo desde este equipo (imagen oficial) |
 
 **Datos que descarga `code-police update`** (a tu computador, con tu permiso):
 

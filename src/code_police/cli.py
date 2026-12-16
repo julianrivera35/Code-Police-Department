@@ -16,6 +16,7 @@ from code_police import (
     appserver,
     evidence,
     graph,
+    localdb,
     netguard,
     offline,
     probe,
@@ -27,6 +28,7 @@ from code_police import (
 )
 from code_police.brief import build_brief
 from code_police.checks import CHECKS, run_checks
+from code_police.docker_local import DockerError
 from code_police.doctor import BLOCKED_ADVICE, as_json_dict, check_tools, launcher_blocked
 from code_police.installer import InstallError, install_skill, skill_python, uninstall_skill
 from code_police.mask import mask_file
@@ -316,6 +318,29 @@ def _cmd_supabase(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_database(args: argparse.Namespace) -> int:
+    project = project_root()
+    if args.action == "start":
+        if not args.engine:
+            raise ValueError("Falta el motor: `code-police database start postgres` (o mysql).")
+        data = localdb.start(project, args.engine, migrations=args.migrations)
+        print(_dump({**data, "use": "En serve y prepare: --env DATABASE_URL={DATABASE_URL} (o {DB_HOST}, {DB_PORT}, "
+                                    "{DB_USER}, {DB_PASSWORD}, {DB_NAME}). Pueden conectarse a ella sin --allow-port.",
+                     "network_note": "Sin salida a internet; solo este equipo la alcanza, por 127.0.0.1. Sus datos "
+                                     "están en memoria y se borran al detenerla."}, ensure_ascii=False))
+    elif args.action == "stop":
+        print("Base de prueba detenida y borrada." if localdb.stop(project) else "No había ninguna base de prueba.")
+    elif args.action == "info":
+        state = localdb.running(project)
+        print(_dump(localdb.info(state) if state else {"running": False}, ensure_ascii=False))
+    else:
+        sql = _read_data_file(args.file) if args.file else args.engine
+        if not sql:
+            raise ValueError("Falta la consulta: `code-police database query \"select …\"` o --file ARCHIVO.")
+        print("\n".join(localdb.query(project, sql)))
+    return 0
+
+
 def _supabase_started(data: dict) -> list[str]:
     capable = data["network_capable"]
     lines = [f"Supabase local listo (solo la base de datos), desde la copia aislada: {data['workdir']}",
@@ -394,9 +419,15 @@ def _cmd_serve(args: argparse.Namespace) -> int:
     service.prepare_probe_dirs(project)
     state = service.start(project, command, env=env, inherit_env=args.inherit_env, timeout=args.timeout,
                           allow_all_interfaces=args.allow_all_interfaces, reuse_sandbox=args.reuse_sandbox,
-                          allow_network=args.allow_network, allow_ports=args.allow_port)
-    info = {"status": "running", "pid": state.pid, "address": f"{state.host}:{state.port}",
+                          allow_network=args.allow_network, allow_ports=args.allow_port, name=args.app, cwd=args.dir)
+    info = {"status": "running", "app": state.name, "pid": state.pid, "address": f"{state.host}:{state.port}",
             "network": state.network, "listeners": state.listeners, "sandbox": state.sandbox, "log": state.log}
+    if state.cwd:
+        info["dir"] = state.cwd
+    if state.reaches:
+        info["reaches_apps"] = state.reaches
+    if state.database_port:
+        info["reaches_database"] = f"127.0.0.1:{state.database_port}"
     if state.allowed_ports:
         info["allowed_ports"] = state.allowed_ports
     outbound = sqlitedb.outbound_integrations(project)
@@ -411,7 +442,8 @@ def _cmd_prepare(args: argparse.Namespace) -> int:
     command = args.command_line[1:] if args.command_line[:1] == ["--"] else args.command_line
     code, lines, network = appserver.prepare(project_root(), command, env=_parse_pairs(args.env, "=", "Variable"),
                                              inherit_env=args.inherit_env, timeout=args.timeout,
-                                             allow_network=args.allow_network, allow_ports=args.allow_port)
+                                             allow_network=args.allow_network, allow_ports=args.allow_port,
+                                             cwd=args.dir)
     ports = {"allowed_ports": sorted(set(args.allow_port))} if args.allow_port else {}
     print(_dump({"exit_code": code, "network": network, **ports, "output_tail": lines,
                  "output_file": f"{OUT_DIR}/{appserver.PREPARE_LOG_DIR}/{appserver.LAST_PREPARE_LOG}"},
@@ -421,26 +453,39 @@ def _cmd_prepare(args: argparse.Namespace) -> int:
 
 def _cmd_stop(args: argparse.Namespace) -> int:
     project = project_root()
-    stopped = service.stop(project)
+    stopped = service.stop(project, args.app)
     evidence.harden_pending(project)
-    print("App detenida." if stopped else "No había ninguna app corriendo.")
+    names = ", ".join(state.name for state in stopped)
+    plural = "s" if len(stopped) > 1 else ""
+    print(f"App{plural} detenida{plural}: {names}." if stopped else "No había ninguna app corriendo.")
+    if args.app is not None:
+        return 0  # the other apps, the local Supabase and the test cookies stay for them
     if supabase_local.is_running(project) and supabase_local.stop(project):
         print("Supabase local detenido y borrado (contenedores y datos).")
+    if localdb.DbState.load(run_dir(project)) is not None and localdb.stop(project):
+        print("Base de prueba detenida y borrada.")
     sessions = real_subdir(project, OUT_DIR, appserver.SESSIONS_DIR)  # never through a symlink
     if sessions is not None:
         shutil.rmtree(sessions, ignore_errors=True)  # test cookies are useless once the app is gone
         print("Cookies de prueba borradas (code-police-out/sessions).")
-    if not stopped:
-        return 0
-    log = read_regular(run_dir(project) / appserver.LOG_FILE, 5_000_000) or b""
-    blocked = [line for line in log.decode("utf-8", "replace").splitlines()
-               if line.startswith(netguard.LOG_PREFIX)]
-    if blocked:
-        print(f"La app intentó {len(blocked)} conexiones o resoluciones bloqueadas: fuera de este equipo, a otros "
-              "servicios locales o a sockets ajenos a la prueba (detalle en el registro de la app, `code-police "
-              "paths`). Puede ser evidencia (SSRF, webhooks).")
-    else:
-        print("No se registraron intentos de la app de conectarse fuera de este equipo.")
+    for state in stopped:
+        log = read_regular(Path(state.log), 5_000_000) if state.log else None
+        blocked = [line for line in (log or b"").decode("utf-8", "replace").splitlines()
+                   if line.startswith(netguard.LOG_PREFIX)]
+        if blocked:
+            print(f"{state.name} intentó {len(blocked)} conexiones o resoluciones bloqueadas: fuera de este equipo, "
+                  "a otros servicios locales o a sockets ajenos a la prueba (detalle en su registro, `code-police "
+                  "apps`). Puede ser evidencia (SSRF, webhooks).")
+        else:
+            print(f"{state.name}: no se registraron intentos de conectarse fuera de lo permitido.")
+    return 0
+
+
+def _cmd_apps(args: argparse.Namespace) -> int:
+    apps = [{"app": name, "address": f"{state.host}:{state.port}", "dir": state.cwd or ".", "pid": state.pid,
+             "network": state.network, "reaches_apps": state.reaches, "log": state.log}
+            for name, state in sorted(service.running_apps(project_root()).items())]
+    print(_dump({"apps": apps}, ensure_ascii=False))
     return 0
 
 
@@ -475,6 +520,7 @@ def _cmd_http(args: argparse.Namespace) -> int:
     cookies = _parse_pairs(args.cookie, "=", "Cookie")
     data = _read_data_file(args.data_file) if args.data_file else args.data
     json_body = _read_data_file(args.json_file) if args.json_file else args.json_body
+    service.select_app(args.app)
     result = probe.send(project, args.method, args.path, identity=args.identity, headers=headers,
                         data=data, json_body=json_body, label=args.label, follow=not args.no_follow,
                         cookies=cookies, fresh=args.fresh, csrf_from=args.csrf_from, find=args.find,
@@ -739,6 +785,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_supabase.add_argument("--no-seed", action="store_true", help="start: no aplicar el seed de la copia.")
     p_supabase.set_defaults(func=_cmd_supabase)
 
+    p_database = sub.add_parser(
+        "database", help="Base de datos de prueba (PostgreSQL o MySQL) en Docker para el modo completo: sin salida a "
+                         "internet, solo en 127.0.0.1, con datos en memoria.")
+    p_database.add_argument("action", choices=("start", "stop", "info", "query"))
+    p_database.add_argument("engine", nargs="?", metavar="postgres|mysql|SQL",
+                            help="start: el motor (la primera vez descarga su imagen y la del relevo). query: la "
+                                 "consulta.")
+    p_database.add_argument("--migrations", metavar="CARPETA",
+                            help="start: archivos .sql del proyecto que se aplican en orden de nombre, ya sin red "
+                                 "(p. ej. db/migrations).")
+    p_database.add_argument("--file", metavar="ARCHIVO", help="query: leer la consulta de un archivo.")
+    p_database.set_defaults(func=_cmd_database)
+
     p_sandbox = sub.add_parser("sandbox",
                                help="Crea la copia aislada del proyecto (sin .env, bases de datos ni subidas).")
     p_sandbox.add_argument("--keep", action="append", metavar="RUTA",
@@ -746,8 +805,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_sandbox.set_defaults(func=_cmd_sandbox)
 
     p_serve = sub.add_parser("serve", help="Arranca la app en la copia aislada, solo en 127.0.0.1.")
+    p_serve.add_argument("--app", default="app", metavar="NOMBRE",
+                         help="Nombre de la app, para levantar varias a la vez (frontend, backend, servicios). "
+                              "Cada una alcanza los puertos de las que ya estaban corriendo.")
+    p_serve.add_argument("--dir", metavar="CARPETA",
+                         help="Carpeta del proyecto desde la que corre (p. ej. apps/web en un monorepo).")
     p_serve.add_argument("--env", action="append", metavar="CLAVE=VALOR",
-                         help="Variable de entorno de prueba ({SANDBOX} y {PORT} se reemplazan).")
+                         help="Variable de entorno de prueba ({SANDBOX}, {PORT} y {PORT:otra-app} se reemplazan).")
     p_serve.add_argument("--inherit-env", action="append", metavar="VARIABLE", default=[],
                          help="Pasar a la app esta variable del entorno actual (por defecto no se pasa ninguna "
                               "credencial del entorno).")
@@ -770,7 +834,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_prep = sub.add_parser("prepare", help="Ejecuta un comando de preparación (migraciones, seed) en la copia "
                                              "aislada, con entorno limpio.")
     p_prep.add_argument("--env", action="append", metavar="CLAVE=VALOR",
-                        help="Variable de entorno de prueba ({SANDBOX} se reemplaza por la ruta de la copia).")
+                        help="Variable de entorno de prueba ({SANDBOX} y {PORT:app} se reemplazan).")
+    p_prep.add_argument("--dir", metavar="CARPETA",
+                        help="Carpeta del proyecto desde la que corre (p. ej. apps/api en un monorepo).")
     p_prep.add_argument("--inherit-env", action="append", metavar="VARIABLE", default=[],
                         help="Pasar esta variable del entorno actual (por defecto no se pasa ninguna credencial).")
     p_prep.add_argument("--timeout", type=_positive_float, default=600.0, help="Segundos máximos (por defecto 600).")
@@ -784,12 +850,17 @@ def build_parser() -> argparse.ArgumentParser:
                         help="Comando a ejecutar dentro de la copia, después de --.")
     p_prep.set_defaults(func=_cmd_prepare)
 
-    p_stop = sub.add_parser("stop", help="Detiene la app que Code Police arrancó.")
+    p_stop = sub.add_parser("stop", help="Detiene las apps que Code Police arrancó (y el Supabase local).")
+    p_stop.add_argument("--app", metavar="NOMBRE", help="Detener solo esta app.")
     p_stop.set_defaults(func=_cmd_stop)
+
+    p_apps = sub.add_parser("apps", help="Lista las apps que Code Police tiene corriendo, con su dirección.")
+    p_apps.set_defaults(func=_cmd_apps)
 
     p_http = sub.add_parser("http", help="Envía una petición a la app que Code Police arrancó y guarda la evidencia.")
     p_http.add_argument("method", help="GET, POST, PUT, DELETE...")
     p_http.add_argument("path", help="Ruta, empezando por / (nunca una dirección).")
+    p_http.add_argument("--app", metavar="NOMBRE", help="A cuál app enviarla, si hay varias corriendo.")
     p_http.add_argument("--as", dest="identity", default="anon", metavar="NOMBRE",
                         help="Identidad con sus propias cookies (por defecto anon).")
     p_http.add_argument("--header", action="append", metavar="NOMBRE:VALOR")
@@ -907,7 +978,7 @@ def build_parser() -> argparse.ArgumentParser:
 # Errors that mean "this cannot be done safely or as asked": a clear message, exit code 2.
 _EXPECTED_ERRORS = (ValueError, re.error, OSError, service.ServiceError, procs.ProcessToolError, SandboxError,
                     UnsafePathError, sqlitedb.DbError, InstallError, ShowError, subprocess.SubprocessError,
-                    sqlite3.Error, supabase_local.SupabaseLocalError)
+                    sqlite3.Error, DockerError)
 
 
 def _utf8_output() -> None:

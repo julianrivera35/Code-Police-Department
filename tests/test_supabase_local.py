@@ -14,6 +14,7 @@ import pytest
 from oscompat import fake_tool, path_with
 
 from code_police import cli, supabase_local
+from code_police.docker_local import DockerError, check_docker_host
 from code_police.paths import run_dir
 from code_police.sandbox import sandbox_path
 from code_police.supabase import review
@@ -21,7 +22,6 @@ from code_police.supabase_local import (
     LocalState,
     SupabaseLocalError,
     check_command,
-    check_docker_host,
     check_sql,
     exposures,
     outcome,
@@ -280,7 +280,7 @@ def test_only_local_commands_on_the_copy_and_only_local_docker(tmp_path):
                  "tcp://localhost:2376"):
         assert check_docker_host(host) == host
     for host in ("tcp://10.0.0.5:2376", "ssh://deploy@build.example.com", "tcp://docker.example.com:2376"):
-        with pytest.raises(SupabaseLocalError):
+        with pytest.raises(DockerError):
             check_docker_host(host)
 
 

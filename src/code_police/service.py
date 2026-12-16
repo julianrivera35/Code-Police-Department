@@ -19,13 +19,20 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from code_police.appserver import ServiceError, ServiceState, is_running, start, stop
+from code_police.appserver import ServiceError, ServiceState, is_running, running_apps, start, stop
 from code_police.appserver import verify_running as _verify_running
 from code_police.paths import OUT_DIR as OUT
 from code_police.paths import UnsafePathError, ensure_private_dir, out_dir
 
 PROBE_HOST = "127.0.0.1"
 PROBE_SUBDIRS = ("evidence", "sessions")
+_target: str | None = None  # the app `code-police http --app NAME` talks to (None: the only one running)
+
+
+def select_app(name: str | None) -> None:
+    """Which app the requests of this process go to, when several are running (probe.py asks for no name)."""
+    global _target
+    _target = name
 
 
 def prepare_probe_dirs(project: Path) -> Path:
@@ -40,7 +47,7 @@ def prepare_probe_dirs(project: Path) -> Path:
 
 
 def verify_running(project: Path) -> ServiceState:
-    state = _verify_running(project)
+    state = _verify_running(project, _target)
     if state.host != PROBE_HOST:
         raise ServiceError(
             f"La app escucha solo en {state.host}:{state.port}. `code-police http` usa {PROBE_HOST}; "
@@ -50,5 +57,5 @@ def verify_running(project: Path) -> ServiceState:
     return state
 
 
-__all__ = ["OUT", "ServiceError", "ServiceState", "is_running", "prepare_probe_dirs", "start", "stop",
-           "verify_running"]
+__all__ = ["OUT", "ServiceError", "ServiceState", "is_running", "prepare_probe_dirs", "running_apps", "select_app",
+           "start", "stop", "verify_running"]

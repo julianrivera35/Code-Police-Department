@@ -28,21 +28,23 @@ Guard rails:
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import re
 import secrets
 import shutil
 import subprocess
-import sys
 import time
 from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 
 from code_police import supabase, supabase_config
 from code_police.appserver import is_running as app_running
-from code_police.guard import LocalOnlyError, check_address, free_local_port
+from code_police.docker_local import DockerError, docker_host, internal_network
+from code_police.docker_local import container_networks as _container_networks
+from code_police.docker_local import project_id as project_id_for
+from code_police.docker_local import run as _docker
+from code_police.guard import free_local_port
 from code_police.paths import (
     atomic_write,
     ensure_private_dir,
@@ -59,7 +61,6 @@ from code_police.sandbox import make_sandbox, sandbox_path
 STATE_FILE = "supabase-local.json"
 HOME_DIR = "supabase-home"
 EVIDENCE_DIR = "evidence"
-PROJECT_PREFIX = "code-police-"
 NETWORK_PREFIX = "code-police-sin-salida-"  # the internal network the database is moved to
 PENDING_DIR = "supabase-pendiente"  # the project's migrations and seed, kept from the CLI until the network is gone
 _MIGRATION_NAME = re.compile(r"^\d+_.*\.sql$")  # what the CLI applies: <timestamp>_<name>.sql, in order
@@ -90,7 +91,7 @@ _OUTBOUND = re.compile(r"\bnet\s*\.\s*http_(?:get|post|delete)\b|\bhttp_(?:get|p
                        re.I)
 
 
-class SupabaseLocalError(RuntimeError):
+class SupabaseLocalError(DockerError):
     pass
 
 
@@ -122,11 +123,6 @@ class LocalState:
                                      ) from None
 
 
-def project_id_for(project: Path) -> str:
-    """The local project id Code Police uses for this project: never the user's own, the same on every run."""
-    return PROJECT_PREFIX + hashlib.sha256(str(project.resolve()).encode()).hexdigest()[:12]
-
-
 def is_running(project: Path) -> bool:
     return (run_dir(project) / STATE_FILE).is_file()
 
@@ -141,37 +137,6 @@ def _tool(name: str, project: Path) -> str:
         raise SupabaseLocalError("Docker no está instalado o no está en el PATH (Docker Desktop lo deja en "
                                  "~/.docker/bin). Lo necesita el Supabase local: `code-police doctor`.")
     raise SupabaseLocalError("La CLI de Supabase no está instalada: `code-police doctor` dice cómo instalarla.")
-
-
-def check_docker_host(host: str) -> str:
-    """The Docker endpoint, only if it is this machine's: a local socket or a loopback address."""
-    scheme, _, rest = host.partition("://")
-    if scheme in ("unix", "npipe"):
-        return host
-    if scheme == "tcp":
-        address = rest.split("/", 1)[0]
-        name = address.rsplit(":", 1)[0] if address.count(":") == 1 or address.startswith("[") else address
-        try:
-            check_address(name)
-            return host
-        except LocalOnlyError:
-            pass
-    raise SupabaseLocalError(f"Docker apunta a otra máquina ({safe_line(scheme, 20)}://…): Code Police solo usa el "
-                             "Docker de este equipo.")
-
-
-def docker_host(docker: str) -> str:
-    host = os.environ.get("DOCKER_HOST", "").strip()
-    if not host:
-        try:
-            proc = subprocess.run([docker, "context", "inspect", "--format", "{{.Endpoints.docker.Host}}"],
-                                  capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL, check=False)
-            host = proc.stdout.strip() if proc.returncode == 0 else ""
-        except (OSError, subprocess.SubprocessError):
-            host = ""
-    if not host:
-        host = "npipe:////./pipe/docker_engine" if sys.platform == "win32" else "unix:///var/run/docker.sock"
-    return check_docker_host(host)
 
 
 def cli_env(project: Path, docker: str) -> dict[str, str]:
@@ -222,14 +187,6 @@ def _tail(proc: subprocess.CompletedProcess, lines: int = 12) -> str:
     text = (proc.stdout or "") + (proc.stderr or "")
     shown = [line for line in text.splitlines() if line.strip() and "Pulling fs layer" not in line]
     return "\n".join(hide_secret_line(safe_line(line, 300)) for line in shown[-lines:])
-
-
-def _docker(docker: str, args: list[str], env: dict[str, str]) -> subprocess.CompletedProcess:
-    try:
-        return subprocess.run([docker, *args], env=env, capture_output=True, text=True, encoding="utf-8",
-                              errors="replace", timeout=60, stdin=subprocess.DEVNULL, check=False)
-    except subprocess.TimeoutExpired:
-        raise SupabaseLocalError("Docker no respondió a tiempo.") from None
 
 
 def containers(docker: str, env: dict[str, str], project_id: str, every: bool = False) -> list[tuple[str, str]]:
@@ -382,23 +339,9 @@ def _seed_files(supabase_dir: Path) -> list[Path]:
     return found
 
 
-def _container_networks(docker: str, env: dict[str, str], container: str) -> list[str]:
-    proc = _docker(docker, ["inspect", "--format", "{{json .NetworkSettings.Networks}}", container], env)
-    try:
-        return sorted(json.loads(proc.stdout or "{}") or {})
-    except ValueError:
-        return []
-
-
 def isolate(docker: str, env: dict[str, str], container: str, network: str, project_id: str) -> None:
     """Move the database container to an ``internal`` network of its own: no route out, no published port."""
-    created = _docker(docker, ["network", "create", "--internal", "--label", f"code-police.project={project_id}",
-                               network], env)
-    if created.returncode != 0 and "already exists" not in (created.stderr or ""):
-        raise SupabaseLocalError(f"Docker no creó la red sin salida: {safe_line(created.stderr, 200)}")
-    internal = _docker(docker, ["network", "inspect", "--format", "{{.Internal}}", network], env)
-    if internal.stdout.strip() != "true":
-        raise SupabaseLocalError(f"La red {network} existe y tiene salida a internet: no se usa.")
+    internal_network(docker, env, network, project_id)
     for name in _container_networks(docker, env, container):
         if name != network:
             _docker(docker, ["network", "disconnect", "--force", name, container], env)
@@ -505,7 +448,7 @@ def start(project: Path, *, seed: bool = True) -> dict:
     except BaseException:
         try:
             stop(project)
-        except SupabaseLocalError:
+        except DockerError:  # SupabaseLocalError too
             pass
         raise
     return {"project_id": project_id, "workdir": str(workdir), "container": db, "network": state.network,

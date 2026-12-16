@@ -132,3 +132,36 @@ def test_large_project_mentions_graphify_only_when_installed(tmp_path, monkeypat
     assert any("graphify no está instalado: ofrécelo una vez" in note for note in detect(tmp_path).notes)
     monkeypatch.setattr(stack_module, "find_tool", lambda name, root=None: "/opt/bin/graphify")
     assert any("construye el mapa de graphify" in note for note in detect(tmp_path).notes)
+
+
+def test_a_monorepo_is_read_package_by_package(tmp_path):
+    write(tmp_path, {
+        "package.json": json.dumps({"private": True, "packageManager": "pnpm@9.12.0", "workspaces": ["apps/*"]}),
+        "pnpm-lock.yaml": "",
+        "apps/web/package.json": json.dumps({"dependencies": {"next": "15", "react": "19", "pg": "8"},
+                                             "scripts": {"test": "vitest run"}}),
+        "services/pagos/package.json": json.dumps({"dependencies": {"express": "4"}}),
+        "services/reportes/pyproject.toml": '[project]\ndependencies = ["fastapi>=0.110", "psycopg>=3"]\n',
+        "tests/fixtures/old/package.json": json.dumps({"dependencies": {"koa": "2"}}),  # not a package of the app
+    })
+    st = detect(tmp_path)
+    assert set(st.frameworks) == {"nextjs", "react", "express", "fastapi"}
+    assert st.packages == {"apps/web": ["nextjs", "react"], "services/pagos": ["express"],
+                           "services/reportes": ["fastapi"]}
+    assert st.services == ["postgresql"] and st.package_manager == "pnpm"
+    assert st.test_command == "pnpm -r test"  # every workspace package with a test script
+
+
+@pytest.mark.parametrize("root, command", [
+    ({"workspaces": ["apps/*"]}, "npm test --workspaces --if-present"),
+    ({"workspaces": ["apps/*"], "packageManager": "yarn@1.22.22"}, None),  # yarn 1 cannot skip packages
+    ({"workspaces": ["apps/*"], "packageManager": "yarn@4.5.0"}, "yarn workspaces foreach -A run test"),
+    ({}, "npm --prefix apps/web test"),  # not a monorepo: the one package with tests
+])
+def test_test_command_of_a_project_with_packages(tmp_path, root, command):
+    write(tmp_path, {"package.json": json.dumps(root),
+                     "apps/web/package.json": json.dumps({"scripts": {"test": "jest"}})})
+    st = detect(tmp_path)
+    assert st.test_command == command
+    if command is None:
+        assert any("yarn --cwd CARPETA test" in note for note in st.notes)

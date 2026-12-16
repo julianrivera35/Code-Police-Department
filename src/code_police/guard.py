@@ -108,6 +108,15 @@ def free_local_port() -> int:
         return s.getsockname()[1]
 
 
+def local_port_answers(port: int, timeout: float = 2.0) -> bool:
+    """Something accepts connections on 127.0.0.1:port (a service Code Police started): only that address."""
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
 @dataclass(frozen=True)
 class LocalTarget:
     """The one service Code Police started and is allowed to test."""

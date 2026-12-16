@@ -88,7 +88,8 @@ TOOLS: tuple[Tool, ...] = (
         name="Docker",
         credit="Docker, Inc. · https://www.docker.com",
         command="docker",
-        purpose="Opcional: corre el Supabase local del modo completo (`code-police supabase start`)",
+        purpose="Opcional: corre el Supabase local y las bases de prueba PostgreSQL o MySQL del modo completo "
+                "(`code-police supabase start`, `code-police database start`)",
         modes=("completo",),
         install_macos="Docker Desktop: https://www.docker.com/products/docker-desktop/",
         install_other="https://docs.docker.com/engine/install/",

@@ -8,17 +8,23 @@ a local process or Docker only when needed).
 from __future__ import annotations
 
 import json
+import os
 import re
 from collections import Counter
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
-from code_police.paths import SKIP_DIRS, find_tool, is_link, iter_files, read_regular
+from code_police.paths import SKIP_DIRS, find_tool, is_link, is_virtualenv, iter_files, other_worktrees, read_regular
 
 _SKIP = set(SKIP_DIRS) | {".git", ".hg", ".svn", "__pycache__", ".pytest_cache", ".mypy_cache", ".next",
                           ".nuxt", ".tox", "coverage", ".idea", ".vscode", ".claude", ".codex", ".agents",
                           "graphify-out", "target", "env"}
 _MAX_FILES = 20000
+# A monorepo's apps and packages, or each microservice, have their own manifest.
+_MANIFESTS = frozenset({"package.json", "pyproject.toml", "Pipfile", "setup.py", "setup.cfg", "manage.py"})
+_MANIFEST_DEPTH = 4  # apps/web, services/pagos/api…
+_MAX_PACKAGES = 200
+_NOT_PACKAGES = frozenset({"tests", "test", "__tests__", "e2e", "fixtures", "examples", "example", "samples", "docs"})
 _MAX_GREP_BYTES = 200_000
 
 LANGUAGES = {
@@ -44,6 +50,8 @@ SERVICES = {"psycopg2": "postgresql", "psycopg2-binary": "postgresql", "psycopg"
             "supabase": "supabase", "@supabase/supabase-js": "supabase", "@supabase/ssr": "supabase"}
 # Supabase is reviewed by `code-police supabase`, not by the Docker level of the other services.
 SUPABASE = "supabase"
+# Databases `code-police database` starts for the full mode: service -> engine.
+TEST_DATABASES = {"postgresql": "postgres", "mysql": "mysql"}
 _SUPABASE_JS = {"@supabase/supabase-js", "@supabase/ssr", "@supabase/auth-helpers-nextjs",
                 "@supabase/auth-helpers-react", "supabase"}
 _SUPABASE_FILE = re.compile(r"(?:^|/)supabase/(?:config\.(?:toml|jsonc|json)|migrations/[^/]+\.sql)$")
@@ -72,6 +80,11 @@ _REQ_NAME = re.compile(r"^\s*([A-Za-z0-9_.\-\[\]]+)")
 _LOCKFILES = (("pnpm-lock.yaml", "pnpm"), ("yarn.lock", "yarn"), ("bun.lock", "bun"), ("bun.lockb", "bun"),
               ("package-lock.json", "npm"), ("npm-shrinkwrap.json", "npm"))
 _RUN_TEST = {"npm": "npm test", "pnpm": "pnpm test", "yarn": "yarn test", "bun": "bun run test"}
+_RUN_TEST_IN = {"npm": "npm --prefix {} test", "pnpm": "pnpm --dir {} test", "yarn": "yarn --cwd {} test",
+                "bun": "bun --cwd {} run test"}
+# Every workspace package that has a test script (yarn 1 has no way to skip the ones without it).
+_RUN_TEST_ALL = {"npm": "npm test --workspaces --if-present", "pnpm": "pnpm -r test",
+                 "yarn": "yarn workspaces foreach -A run test", "bun": "bun run --filter '*' test"}
 
 
 @dataclass
@@ -84,6 +97,7 @@ class Stack:
     test_files: int = 0
     test_command: str | None = None
     package_manager: str | None = None  # npm, pnpm, yarn or bun, for JavaScript projects
+    packages: dict[str, list[str]] = field(default_factory=dict)  # folder of each app, package or service: frameworks
     entry_points: list[str] = field(default_factory=list)
     has_dockerfile: bool = False
     has_compose: bool = False
@@ -139,6 +153,8 @@ class _JsPackage:
     deps: set[str] = field(default_factory=set)
     test_script: str | None = None
     manager: str | None = None  # None: not a JavaScript project
+    workspaces: bool = False
+    yarn_berry: bool = False  # yarn 2 or later
 
 
 def _package_manager(root: Path, declared: object) -> str:
@@ -169,7 +185,53 @@ def _js_package(root: Path) -> _JsPackage:
         script = None
     if script and "no test specified" in script:
         script = None
-    return _JsPackage(deps, script, _package_manager(root, data.get("packageManager")))
+    declared = data.get("packageManager")
+    berry = (root / ".yarnrc.yml").is_file() or bool(re.match(r"yarn@(?:[2-9]|\d\d)", str(declared or "")))
+    workspaces = bool(data.get("workspaces")) or (root / "pnpm-workspace.yaml").is_file()
+    return _JsPackage(deps, script, _package_manager(root, declared), workspaces, berry)
+
+
+def manifest_folders(root: Path) -> list[Path]:
+    """The root and every folder below it with its own manifest (a monorepo's apps and packages, each
+    microservice), up to four levels down. Cheap: only folders are walked; tests, examples and other worktrees
+    are not the project's packages."""
+    root = root.resolve()
+    others = {root / rel for rel in other_worktrees(root)}
+    found = [root]
+    for dirpath, dirnames, filenames in os.walk(root):
+        here = Path(dirpath)
+        depth = len(here.relative_to(root).parts)
+        if here != root and (_MANIFESTS.intersection(filenames)
+                             or any(n.startswith("requirements") and n.endswith(".txt") for n in filenames)):
+            found.append(here)
+            if len(found) >= _MAX_PACKAGES:
+                break
+        dirnames[:] = sorted(d for d in dirnames if depth < _MANIFEST_DEPTH and d not in _SKIP
+                             and d not in _NOT_PACKAGES and not d.startswith(".") and not is_link(here / d)
+                             and not is_virtualenv(here / d) and here / d not in others)
+    return found
+
+
+def _frameworks(folder: Path, py: set[str], js: set[str]) -> list[str]:
+    found = [fw for dep, fw in PY_FRAMEWORKS.items() if dep in py]
+    found += [fw for dep, fw in JS_FRAMEWORKS.items() if dep in js]
+    return found + (["django"] if (folder / "manage.py").is_file() else [])
+
+
+def _js_test_command(root: Path, packages: dict[Path, _JsPackage]) -> str | None:
+    """The root's test script; else every workspace package's; else the only package that has one."""
+    top = packages[root]
+    if top.test_script and top.manager:
+        return _RUN_TEST[top.manager]
+    with_tests = [folder for folder, package in packages.items() if folder != root and package.test_script]
+    if not with_tests:
+        return None
+    manager = top.manager or packages[with_tests[0]].manager or "npm"
+    if top.workspaces:
+        return None if manager == "yarn" and not top.yarn_berry else _RUN_TEST_ALL[manager]
+    if len(with_tests) == 1:
+        return _RUN_TEST_IN[manager].format(with_tests[0].relative_to(root).as_posix())
+    return None
 
 
 def _supabase_marker(root: Path, path: Path, rel: str) -> bool:
@@ -182,22 +244,9 @@ def _supabase_marker(root: Path, path: Path, rel: str) -> bool:
 
 
 def detect_frameworks(root: Path) -> set[str]:
-    """Frameworks named in the project's manifests, at the root and one folder down (backend/, server/, api/…).
-
-    Cheap: no walk over the source tree.
-    """
-    root = root.resolve()
-    found: set[str] = set()
-    folders = [root] + sorted(d for d in root.iterdir() if d.is_dir() and not is_link(d)
-                              and d.name not in _SKIP and not d.name.startswith("."))[:50]
-    for folder in folders:
-        py = _python_deps(folder)
-        js = _js_package(folder).deps
-        found |= {fw for dep, fw in PY_FRAMEWORKS.items() if dep in py}
-        found |= {fw for dep, fw in JS_FRAMEWORKS.items() if dep in js}
-        if (folder / "manage.py").is_file():
-            found.add("django")
-    return found
+    """Frameworks named in the manifests of the project and of each of its packages (apps/web, backend/…)."""
+    return {fw for folder in manifest_folders(root)
+            for fw in _frameworks(folder, _python_deps(folder), _js_package(folder).deps)}
 
 
 def detect(root: Path) -> Stack:
@@ -242,12 +291,18 @@ def detect(root: Path) -> Stack:
     st.source_files = sum(n for lang, n in langs.items() if lang != "html")
     st.entry_points = entry
 
-    py = _python_deps(root)
-    package = _js_package(root)
-    js = package.deps
-    st.package_manager = package.manager
-    st.frameworks += [fw for dep, fw in PY_FRAMEWORKS.items() if dep in py]
-    st.frameworks += [fw for dep, fw in JS_FRAMEWORKS.items() if dep in js]
+    folders = manifest_folders(root)
+    py_deps = {folder: _python_deps(folder) for folder in folders}
+    js_packages = {folder: _js_package(folder) for folder in folders}
+    py = set().union(*py_deps.values())
+    js = set().union(*(package.deps for package in js_packages.values()))
+    st.package_manager = js_packages[root].manager or next(
+        (package.manager for package in js_packages.values() if package.manager), None)
+    for folder in folders:
+        st.frameworks += _frameworks(folder, py_deps[folder], js_packages[folder].deps)
+        if folder != root:
+            st.packages[folder.relative_to(root).as_posix()] = _frameworks(folder, py_deps[folder],
+                                                                           js_packages[folder].deps)
     st.test_frameworks += [t for dep, t in PY_TEST.items() if dep in py]
     st.test_frameworks += [t for dep, t in JS_TEST.items() if dep in js]
     st.services = sorted({svc for dep, svc in SERVICES.items() if dep in py or dep in js}
@@ -259,8 +314,9 @@ def detect(root: Path) -> Stack:
     st.frameworks = list(dict.fromkeys(st.frameworks))
     st.test_frameworks = list(dict.fromkeys(st.test_frameworks))
 
-    if package.test_script and package.manager:
-        st.test_command = _RUN_TEST[package.manager]
+    js_tests = _js_test_command(root, js_packages)
+    if js_tests:
+        st.test_command = js_tests
     elif "pytest" in st.test_frameworks:
         st.test_command = "python -m pytest"
     elif "django" in st.frameworks and (root / "manage.py").is_file():
@@ -272,12 +328,16 @@ def detect(root: Path) -> Stack:
     backend = [fw for fw in st.frameworks if fw in TEST_CLIENT]
     if backend:
         st.test_client = TEST_CLIENT[backend[0]]
-    external = [svc for svc in st.services if svc != SUPABASE]
+    databases = [svc for svc in st.services if svc in TEST_DATABASES]
+    external = [svc for svc in st.services if svc != SUPABASE and svc not in TEST_DATABASES]
+    if databases:
+        st.notes.append(f"Usa {', '.join(databases)}: `code-police database start {TEST_DATABASES[databases[0]]}` "
+                        "levanta una base de prueba aislada (Docker) para el modo completo.")
     if external or st.has_compose:
         st.verification_level = "docker"
         st.notes.append("Usa servicios externos (" + ", ".join(external or ["docker compose"]) +
-                        "): las comprobaciones de despliegue y del motor de base de datos necesitan Docker (nivel 3, "
-                        "todavía no disponible); la lógica de la app se puede probar en proceso.")
+                        "): esos servicios y las comprobaciones de despliegue necesitan Docker (nivel 3, todavía no "
+                        "disponible); la lógica de la app se puede probar en proceso.")
     elif backend:
         st.verification_level = "in-process"
     elif st.static_site or any(fw in FRONTEND for fw in st.frameworks):
@@ -296,4 +356,9 @@ def detect(root: Path) -> Stack:
         st.notes.append("Proyecto grande: " + graph_note)
     if st.test_files == 0:
         st.notes.append("No hay pruebas automáticas.")
+    if not st.test_command and (with_tests := [f.relative_to(root).as_posix() for f, p in js_packages.items()
+                                               if p.test_script]):
+        manager = st.package_manager or "npm"
+        st.notes.append(f"Pruebas en varios paquetes ({', '.join(with_tests[:10])}): córrelas en cada uno con "
+                        f"`{_RUN_TEST_IN[manager].format('CARPETA')}`.")
     return st
