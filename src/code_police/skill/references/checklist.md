@@ -136,11 +136,11 @@ Every item has an id and a *quick check*: its result is already in `code-police 
 
 ## Supabase · A01 (except where noted) · ISO 8.3, 8.26
 
-Only when the stack lists `supabase`; otherwise one line covers the section: `SB1-SB9 · no aplica · sin Supabase`. Quick checks: the brief's `Supabase` section (`code-police supabase` lists every line). The anon key ships in the frontend, so anything the `anon` role can do, anyone can do. Full mode confirms SB1, SB2, SB4, SB5 and SB6 against a local Supabase (`references/full-mode.md`, Supabase).
+Only when the stack lists `supabase`; otherwise one line covers the section: `SB1-SB11 · no aplica · sin Supabase`. Quick checks: the brief's `Supabase` section (`code-police supabase` lists every line). The anon key ships in the frontend, so anything the `anon` role can do, anyone can do. Full mode confirms SB1, SB2, SB4, SB5 and SB6 against a local Supabase (`references/full-mode.md`, Supabase).
 
 - **SB1** Every table in a schema the API exposes (`public`, or `[api] schemas`) has RLS enabled, and no later migration disables it.
   *Quick check:* SB1 lines; confirm no other migration enables it (dynamic `DO`/`EXECUTE`) and the table is not revoked from `anon`.
-- **SB2** Policies do not let every row through: `USING (true)` / `WITH CHECK (true)`, `auth.uid() IS NOT NULL` or only `bucket_id = '…'` on writes; owner checks compare a column with `auth.uid()`. No `TO` clause means every role, `anon` included.
+- **SB2** Policies do not let every row through: `USING (true)` / `WITH CHECK (true)`, `auth.uid() IS NOT NULL` or only `bucket_id = '…'` on writes; owner checks compare a column with `auth.uid()`. No `TO` clause means every role, `anon` included. "Any session" with sign-up open (`enable_signup`, on by default) is anyone: they create an account first.
   *Quick check:* SB2 lines; for SELECT, decide whether those rows are meant to be public.
 - **SB3** `SECURITY DEFINER` functions fix `search_path` (`SET search_path = ''`) and qualify names (A02, CWE-426).
   *Quick check:* SB3 lines.
@@ -156,6 +156,10 @@ Only when the stack lists `supabase`; otherwise one line covers the section: `SB
   *Quick check:* SB8 lines.
 - **SB9** The `service_role` key (or an `sb_secret_` key) never reaches the browser: not in frontend code, not under a public prefix (`VITE_`, `NEXT_PUBLIC_`, `EXPO_PUBLIC_`, `REACT_APP_`), not in bundler config (A04, CWE-798). Files under `supabase/functions/` are server-side.
   *Quick check:* SB9 lines; for "parece del frontend", check whether the file only runs on the server.
+- **SB10** Authorization never reads `user_metadata` (`auth.jwt() -> 'user_metadata'`, `raw_user_meta_data`), in a policy or in a function a policy calls: every user can edit their own with `supabase.auth.updateUser`. Roles go in `app_metadata` or a table only the server writes (A01, CWE-639).
+  *Quick check:* SB10 lines.
+- **SB11** A user who may UPDATE their own row cannot change its privilege columns (`role`, `is_admin`, `plan`, `credits`…): `GRANT UPDATE (column, …)` limits the columns, or a trigger refuses the change (A01, CWE-915). Postgres reuses `USING` as `WITH CHECK` when a policy has none, so a missing `WITH CHECK` alone does not let a user hand a row to someone else.
+  *Quick check:* SB11 lines; read the table's triggers before reporting.
 
 ## Clean code that affects security
 

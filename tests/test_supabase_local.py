@@ -6,7 +6,8 @@ answer like the real ones. A real local Supabase runs only with CODE_POLICE_REAL
 
 import json
 import os
-import sys
+import socket
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -67,34 +68,68 @@ keys = ("HOME", "SUPABASE_HOME", "SUPABASE_TELEMETRY_DISABLED", "DO_NOT_TRACK", 
 with open(state / "supabase.log", "a") as log:
     log.write(json.dumps({{"args": args, "cwd": os.getcwd(), "env": {{k: os.environ.get(k) for k in keys}}}}) + "\\n")
 running = json.loads((state / "containers.json").read_text()) if (state / "containers.json").exists() else {{}}
+networks = json.loads((state / "networks.json").read_text()) if (state / "networks.json").exists() else {{}}
 workdir = pathlib.Path(args[args.index("--workdir") + 1])
 if args[:2] == ["db", "start"]:
     text = (workdir / "supabase" / "config.toml").read_text()
     project = re.search(r'^project_id = "([^"]+)"', text, re.M).group(1)
     port = re.search(r"^\\[db\\]\\nport = (\\d+)", text, re.M).group(1)
-    running[project] = {{"name": "supabase_db_" + project, "ports": "0.0.0.0:" + port + "->5432/tcp"}}
-    print("Seeding data from supabase/seed.sql...")
+    running[project] = {{"name": "supabase_db_" + project, "ports": "0.0.0.0:" + port + "->5432/tcp",
+                        "networks": ["supabase_network_" + project]}}
+    networks["supabase_network_" + project] = {{"internal": False}}
+    print("Started local database.")
 elif args[0] == "stop":
-    running.pop(args[args.index("--project-id") + 1], None)
+    project = args[args.index("--project-id") + 1]
+    running.pop(project, None)
+    networks.pop("supabase_network_" + project, None)
 (state / "containers.json").write_text(json.dumps(running))
+(state / "networks.json").write_text(json.dumps(networks))
 """
 
 FAKE_DOCKER = """
 import json, sys, pathlib, subprocess
 state = pathlib.Path({state!r})
 args = sys.argv[1:]
+with open(state / "docker.log", "a") as log:
+    log.write(json.dumps(args) + "\\n")
 running = json.loads((state / "containers.json").read_text()) if (state / "containers.json").exists() else {{}}
+networks = json.loads((state / "networks.json").read_text()) if (state / "networks.json").exists() else {{}}
+
+
+def container(name):
+    return next((c for c in running.values() if c["name"] == name), None)
+
+
 if args[:2] == ["context", "inspect"]:
     print("unix:///fake/docker.sock")
 elif args[0] == "ps":
     project = [a for a in args if a.startswith("label=")][0].split("=", 2)[2]
     if project in running:
         print(running[project]["name"] + "\\t" + running[project]["ports"])
+elif args[0] == "inspect":
+    found = container(args[-1])
+    print(json.dumps({{n: {{}} for n in found["networks"]}} if found else {{}}))
+elif args[:2] == ["network", "create"]:
+    networks[args[-1]] = {{"internal": "--internal" in args}}
+elif args[:2] == ["network", "inspect"]:
+    print("true" if networks.get(args[-1], {{}}).get("internal") else "false")
+elif args[:2] == ["network", "disconnect"]:
+    container(args[-1])["networks"].remove(args[-2])
+elif args[:2] == ["network", "connect"]:
+    container(args[-1])["networks"].append(args[-2])
+elif args[:2] == ["network", "rm"]:
+    networks.pop(args[-1], None)
+elif args[:2] == ["network", "ls"]:
+    print("\\n".join(networks))
 elif args[0] == "exec":
+    found = container(args[4])
+    sql = sys.stdin.read()
     with open(state / "docker-exec.log", "a") as log:
-        log.write(json.dumps(args) + "\\n")
-    sys.stdout.write(subprocess.run([sys.executable, str(state / "psql_impl.py")], input=sys.stdin.read(),
+        log.write(json.dumps({{"args": args, "networks": found["networks"] if found else None}}) + "\\n")
+    sys.stdout.write(subprocess.run([sys.executable, str(state / "psql_impl.py")], input=sql,
                                     capture_output=True, text=True).stdout)
+(state / "containers.json").write_text(json.dumps(running))
+(state / "networks.json").write_text(json.dumps(networks))
 """
 
 # Discovery: two tables; checks: the open table answers like a table without RLS, the other like one with it.
@@ -104,6 +139,11 @@ state = pathlib.Path({state!r})
 sql = sys.stdin.read()
 with open(state / "psql.log", "a") as log:
     log.write(json.dumps({{"args": sys.argv[1:], "sql": sql}}) + "\\n")
+if "'CP|ext|'" in sql:  # what could call other machines, listed after the start
+    print("CP|ext|pg_net")
+    print("CP|server|remota|postgres_fdw")
+    print("CP|cron|1")
+    sys.exit(0)
 if "CP|meta|" in sql:
     print("CP|meta|" + json.dumps({{"http": False, "auth_users": True}}))
     rls = {{"cmd": "*", "using": "(auth.uid() = user_id)", "check": None}}
@@ -169,12 +209,10 @@ def log(state, name):
 
 def test_start_runs_only_on_the_copy_with_its_own_id_and_ports(tmp_path, monkeypatch, capsys, fakes):
     root = project(tmp_path, monkeypatch)
-    assert cli.main(["supabase", "start"]) == 2  # Docker published the database to the whole network: stopped
-    assert "todas las interfaces" in capsys.readouterr().err and not supabase_local.is_running(root)
-    assert cli.main(["supabase", "start", "--allow-all-interfaces"]) == 0  # the user accepted it
+    assert cli.main(["supabase", "start"]) == 0
     out = capsys.readouterr().out
     copy = sandbox_path(root)
-    call = [c for c in log(fakes, "supabase.log") if c["args"][:2] == ["db", "start"]][-1]
+    [call] = log(fakes, "supabase.log")
     assert call["args"] == ["db", "start", "--workdir", str(copy)] and Path(call["cwd"]) == copy
     env = call["env"]
     assert env["SUPABASE_TELEMETRY_DISABLED"] == env["DO_NOT_TRACK"] == env["SUPABASE_NO_UPDATE_NOTIFIER"] == "1"
@@ -187,25 +225,38 @@ def test_start_runs_only_on_the_copy_with_its_own_id_and_ports(tmp_path, monkeyp
     assert f"[db]\nport = {state.db_port}\n" in config and state.db_port != 54322
     assert "port = 54321" not in config and "port = 587" in config  # the real mail server's port is not touched
     assert (root / "supabase" / "config.toml").read_text() == CONFIG  # the project itself never changes
-    assert (copy / "supabase" / "migrations" / "20240101000000_init.sql").read_text() == MIGRATION
     assert not (copy / "supabase" / ".temp").exists() and not (copy / ".supabase").exists()
-    assert f"base 127.0.0.1:{state.db_port}" in out and "todas las interfaces" in out
-    assert f"--allow-port {state.db_port}" in out
+    # The CLI starts an empty database: the project's SQL is not where it would apply it.
+    assert not list((copy / "supabase" / "migrations").glob("*.sql")) and not (copy / "supabase" / "seed.sql").exists()
+
+    docker = log(fakes, "docker.log")
+    label = f"code-police.project={state.project_id}"
+    assert ["network", "create", "--internal", "--label", label, state.network] in docker
+    assert ["network", "connect", state.network, state.container] in docker
+    executed = log(fakes, "docker-exec.log")
+    assert executed and all(e["networks"] == [state.network] for e in executed)  # project SQL only without network
+    sqls = [e["sql"] for e in log(fakes, "psql.log")]
+    seed = "insert into public.open_notes (user_id) values (null);\n"
+    assert sqls.index(MIGRATION) < sqls.index(seed)  # migrations, then the seed, as the CLI would
+    assert "sin salida" in out and "migraciones: 1 · seed: 1" in out
+    assert "extensiones pg_net · servidores externos remota|postgres_fdw · tareas programadas 1" in out
 
     assert cli.main(["supabase", "start"]) == 2  # one at a time
     assert "Ya hay un Supabase local" in capsys.readouterr().err
 
 
-def test_start_refuses_sql_that_reaches_other_machines_without_a_yes(tmp_path, monkeypatch, capsys, fakes):
-    project(tmp_path, monkeypatch, {"supabase/migrations/20240201000000_cron.sql":
-                                    "select cron.schedule('ping', '* * * * *', $$ select net.http_post("
-                                    "url := 'https://example.com/hook') $$);\n"})
-    assert cli.main(["supabase", "start"]) == 2
-    err = capsys.readouterr().err
-    assert "20240201000000_cron.sql:1" in err and "cron.schedule" in err and "--allow-outbound" in err
-    assert log(fakes, "supabase.log") == []  # refused before the CLI ran
-    assert cli.main(["supabase", "start", "--allow-outbound", "--allow-all-interfaces"]) == 0
-    assert "Llamadas fuera de la base permitidas" in capsys.readouterr().out
+def test_sql_that_calls_out_only_ever_runs_without_a_network(tmp_path, monkeypatch, capsys, fakes):
+    """A hostile migration can hide its call (dynamic SQL, quoted names): the network is what stops it, not a regex."""
+    root = project(tmp_path, monkeypatch, {"supabase/migrations/20240201000000_cron.sql":
+                                           "select cron.schedule('ping', '* * * * *', $$ select net.http_post("
+                                           "url := 'https://example.com/hook') $$);\n"})
+    assert cli.main(["supabase", "start"]) == 0
+    out = capsys.readouterr().out
+    assert "20240201000000_cron.sql:1" in out and "no pudo: no hay red" in out
+    state = LocalState.load(run_dir(root))
+    executed = log(fakes, "docker-exec.log")
+    assert any("net.http_post" in e["sql"] for e in log(fakes, "psql.log"))
+    assert executed and all(e["networks"] == [state.network] for e in executed)
 
 
 def test_only_local_commands_on_the_copy_and_only_local_docker(tmp_path):
@@ -234,12 +285,15 @@ def test_only_local_commands_on_the_copy_and_only_local_docker(tmp_path):
 
 def test_stop_only_touches_its_own_supabase(tmp_path, monkeypatch, capsys, fakes):
     root = project(tmp_path, monkeypatch)
-    assert cli.main(["supabase", "start", "--allow-all-interfaces"]) == 0
+    assert cli.main(["supabase", "start"]) == 0
     mine = project_id_for(root)
     assert cli.main(["stop"]) == 0  # `code-police stop` stops it too
     assert "Supabase local detenido y borrado" in capsys.readouterr().out
     stop = log(fakes, "supabase.log")[-1]["args"]
     assert stop[:4] == ["stop", "--project-id", mine, "--no-backup"]
+    removed = [args for args in log(fakes, "docker.log") if args[:2] == ["network", "rm"]]
+    assert removed == [["network", "rm", supabase_local.NETWORK_PREFIX + mine]]  # its own network, by name
+    assert json.loads((fakes / "networks.json").read_text()) == {}
     assert not supabase_local.is_running(root)
     assert cli.main(["supabase", "stop"]) == 0 and "No había" in capsys.readouterr().out
 
@@ -253,15 +307,12 @@ def test_stop_only_touches_its_own_supabase(tmp_path, monkeypatch, capsys, fakes
 
 def test_rls_checks_are_rolled_back_and_report_only_counts(tmp_path, monkeypatch, capsys, fakes):
     root = project(tmp_path, monkeypatch)
-    assert cli.main(["supabase", "start", "--allow-all-interfaces"]) == 0
+    assert cli.main(["supabase", "start"]) == 0
     capsys.readouterr()
     assert cli.main(["supabase", "test"]) == 0
     out = capsys.readouterr().out
-    state = LocalState.load(run_dir(root))
-    discovery, checks = log(fakes, "psql.log")
-    assert discovery["args"][discovery["args"].index("-h") + 1] == "127.0.0.1"
-    assert discovery["args"][discovery["args"].index("-p") + 1] == str(state.db_port)
-    sql = checks["sql"]
+    entries = log(fakes, "psql.log")
+    sql = next(e["sql"] for e in entries if "begin;" in e["sql"])
     assert sql.count("begin;") == sql.count("rollback;") == 16 and "commit" not in sql.lower()
     assert "set local role anon;" in sql and "set local role authenticated;" in sql
     assert "set local request.jwt.claim.sub to 'c0de0000-0000-4000-8000-00000000000a';" in sql
@@ -285,18 +336,22 @@ def test_rls_checks_are_rolled_back_and_report_only_counts(tmp_path, monkeypatch
     assert [t["table"] for t in json.loads(capsys.readouterr().out)["tables"]] == ["public.open_notes"]
 
 
-def test_psql_inside_the_container_when_the_host_has_none(tmp_path, monkeypatch, capsys, fakes):
-    project(tmp_path, monkeypatch)
-    bin_dir = tmp_path / "bin"
-    assert cli.main(["supabase", "start", "--allow-all-interfaces"]) == 0
-    for name in ("psql", "psql.exe"):
-        (bin_dir / name).unlink(missing_ok=True)
-    if sys.platform != "win32":
-        monkeypatch.setenv("PATH", str(bin_dir))  # no system folders: a real psql there must not be used
+def test_tests_run_psql_inside_the_isolated_container_only(tmp_path, monkeypatch, capsys, fakes):
+    root = project(tmp_path, monkeypatch)
+    assert cli.main(["supabase", "start"]) == 0
     assert cli.main(["supabase", "test"]) == 0
-    [first, *_] = log(fakes, "docker-exec.log")
-    assert first[:4] == ["exec", "-i", "-e", "PGPASSWORD=postgres"] and first[4].startswith("supabase_db_code-police-")
-    assert first[first.index("-h") + 1] == "127.0.0.1"
+    state = LocalState.load(run_dir(root))
+    for entry in log(fakes, "docker-exec.log"):
+        assert entry["args"][:5] == ["exec", "-i", "-e", "PGPASSWORD=postgres", state.container]
+        assert entry["networks"] == [state.network]
+    assert all(e["args"] == [] for e in log(fakes, "psql.log"))  # never the host's psql: the port is unreachable
+
+    containers = json.loads((fakes / "containers.json").read_text())  # someone gave it a network again
+    containers[state.project_id]["networks"].append("bridge")
+    (fakes / "containers.json").write_text(json.dumps(containers))
+    capsys.readouterr()
+    assert cli.main(["supabase", "test"]) == 2
+    assert "red sin salida" in capsys.readouterr().err
 
 
 def test_sql_generation_quotes_names_and_classifies_results():
@@ -373,9 +428,21 @@ def test_real_local_supabase(tmp_path, monkeypatch, capsys):
     })
     monkeypatch.chdir(root)
     try:
-        # Docker Desktop and the CI runner publish on every interface by default; test data only, for seconds.
-        assert cli.main(["supabase", "start", "--allow-all-interfaces"]) == 0, capsys.readouterr().err
+        assert cli.main(["supabase", "start"]) == 0, capsys.readouterr().err
         capsys.readouterr()
+        state = LocalState.load(run_dir(root))
+        docker = supabase_local._tool("docker", root)
+        reach = subprocess.run([docker, "exec", state.container, "timeout", "5", "bash", "-c",
+                                "echo > /dev/tcp/1.1.1.1/443"], capture_output=True, check=False)
+        assert reach.returncode != 0  # the database cannot reach the internet
+        with socket.socket() as probe:  # nor can anyone reach it: the published port leads nowhere
+            probe.settimeout(5)
+            try:
+                probe.connect(("127.0.0.1", state.db_port))
+                probe.sendall(b"\x00\x00\x00\x08\x04\xd2\x16\x2f")  # Postgres SSLRequest
+                assert probe.recv(1) == b""
+            except OSError:
+                pass
         assert cli.main(["supabase", "test", "--json"]) == 0
         data = json.loads(capsys.readouterr().out)
         tables = {t["table"]: t for t in data["tables"]}

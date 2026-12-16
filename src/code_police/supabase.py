@@ -6,7 +6,7 @@ security lives in the database: Row Level Security (RLS), the grants of the
 buckets, edge functions and which key the frontend holds. This module reads the
 SQL (``supabase/migrations/*.sql`` first, then any other ``.sql`` file), the
 CLI's ``supabase/config.toml`` (``config.jsonc`` from CLI 3), the edge functions and the frontend source, and lists
-each place worth reading with its file and line, by checklist id (SB1-SB9).
+each place worth reading with its file and line, by checklist id (SB1-SB11).
 
 A line means "look here", never "this is a problem": the agent confirms it by
 reading the code. Nothing runs against Supabase, and keys are never printed (a
@@ -41,7 +41,7 @@ NAME_WIDTH = 80
 # Tests (pgTAP in supabase/tests too), fixtures and examples are not the app's own schema or code.
 EXCLUDED_DIRS = SKIP_DIRS | {"tests", "test", "__tests__", "e2e", "cypress", "fixtures", "docs", "examples"}
 API_ROLES = frozenset({"anon", "authenticated"})
-IDS = tuple(f"SB{n}" for n in range(1, 10))
+IDS = tuple(f"SB{n}" for n in range(1, 12))
 TITLES = {
     "SB1": "Tablas sin RLS",
     "SB2": "Políticas que dejan pasar todo",
@@ -52,14 +52,16 @@ TITLES = {
     "SB7": "Funciones edge sin verificar el JWT",
     "SB8": "Funciones edge con CORS abierto (*)",
     "SB9": "Llave service_role fuera del servidor",
+    "SB10": "Políticas que deciden con user_metadata (el usuario lo edita)",
+    "SB11": "Columnas de privilegio que el usuario cambia en su propia fila",
 }
 NOTE = ("Avisos leídos de los archivos (nada se ejecuta contra Supabase): cada uno es un lugar para leer, no un "
-        "hallazgo. Confírmalo con `code-police show ARCHIVO:LÍNEA`; la gravedad sale de severity.md (SB1-SB9).")
+        "hallazgo. Confírmalo con `code-police show ARCHIVO:LÍNEA`; la gravedad sale de severity.md (SB1-SB11).")
 
 
 @dataclass(frozen=True)
 class Issue:
-    id: str  # checklist id, SB1..SB9
+    id: str  # checklist id, SB1..SB11
     file: str
     line: int
     text: str  # Spanish, one line, project names already made safe
@@ -76,6 +78,7 @@ class Statement:
     file: str
     line: int
     text: str  # comments dropped, dollar-quoted bodies replaced by $$
+    body: str = ""  # those dollar-quoted bodies (a function's code), for checks that need what it reads
 
 
 # ---------------------------------------------------------------- SQL splitting
@@ -183,7 +186,7 @@ def statements(rel: str, sql: str, dynamic: list[str] | None = None) -> list[Sta
             line = bisect_right(newlines, base + offset) + 1
             if nested:
                 stmt = _PLPGSQL_LEAD.sub("", stmt, count=1)
-            found.append(Statement(rel, line, stmt))
+            found.append(Statement(rel, line, stmt, "\n".join(body for _, body in bodies)))
             for body_offset, body in bodies:
                 if dynamic is not None and _DYNAMIC_RLS.search(body):
                     dynamic.append(f"{rel}:{bisect_right(newlines, base + body_offset) + 1}")
@@ -318,6 +321,8 @@ class Relation:
     disabled_at: str = ""  # file:line of a later DISABLE ROW LEVEL SECURITY
     invoker: bool = False  # views: security_invoker
     revoked: set[str] = field(default_factory=set)  # API roles whose privileges were revoked
+    columns: list[str] = field(default_factory=list)
+    update_columns: set[str] | None = None  # what `authenticated` may UPDATE; None: every column
 
 
 @dataclass
@@ -329,6 +334,7 @@ class Function:
     search_path: bool = False
     trigger: bool = False
     revoked: set[str] = field(default_factory=set)
+    metadata: bool = False  # its body reads user_metadata, which the user can edit
 
 
 @dataclass
@@ -432,7 +438,8 @@ class SqlModel:
         key = qname(m["name"])
         if key in self.relations and self.relations[key].kind == "table":
             return  # CREATE TABLE IF NOT EXISTS again (a schema file after the migrations): keep its state
-        rel = Relation(st.file, st.line, "table", revoked=self._defaults("tables", key[0]))
+        rel = Relation(st.file, st.line, "table", revoked=self._defaults("tables", key[0]),
+                       columns=_columns(st.text[m.end():]))
         if key in self.pending_rls:
             rel.rls, rel.disabled_at = self.pending_rls.pop(key)
         self.relations[key] = rel
@@ -447,6 +454,8 @@ class SqlModel:
                 self.pending_rls[key] = state
             else:
                 rel.rls, rel.disabled_at = state
+        if rel is not None:
+            rel.columns += [ident(c) for c in _ADD_COLUMN.findall(rest) if ident(c) not in rel.columns]
         renamed = _RENAME.match(rest)
         if renamed and rel is not None:
             self._rename_relation(key, (key[0], ident(renamed["new"])))
@@ -516,7 +525,8 @@ class SqlModel:
         self.functions[key] = Function(st.file, st.line, m["kind"].lower(), definer=bool(_DEFINER.search(after)),
                                        search_path=bool(_SEARCH_PATH.search(after)),
                                        trigger=bool(_RETURNS_TRIGGER.match(after)),
-                                       revoked=old.revoked if old else self._defaults("functions", key[0]))
+                                       revoked=old.revoked if old else self._defaults("functions", key[0]),
+                                       metadata=bool(_USER_METADATA.search(after) or _USER_METADATA.search(st.body)))
 
     def _alter_function(self, st: Statement, m: re.Match) -> None:
         key = qname(m["name"])
@@ -590,6 +600,8 @@ class SqlModel:
                 obj.revoked -= roles
             elif _revokes_access(privs, obj):
                 obj.revoked |= roles
+            if isinstance(obj, Relation) and roles & {"authenticated", "public"}:
+                _update_privilege(obj, privs, grant)
 
     def _default_privilege(self, st: Statement, m: re.Match) -> None:
         kind = "tables" if m["objs"].lower() == "tables" else "functions"
@@ -621,6 +633,44 @@ class SqlModel:
         names = re.findall(r"'((?:[^']|'')*)'", m["where"] or "") or list(self.buckets)
         for name in names:
             self.buckets[name.replace("''", "'")] = Bucket(st.file, st.line, _is_true(public.group(1)))
+
+
+_CONSTRAINT_START = re.compile(r"(?:constraint|primary|foreign|unique|check|exclude|like)\b", re.I)
+_ADD_COLUMN = re.compile(rf"\badd\s+(?:column\s+)?(?:if\s+not\s+exists\s+)?(?!constraint\b|primary\b|foreign\b|"
+                         rf"unique\b|check\b|exclude\b)({_ID})", re.I)
+_UPDATE_PRIV = re.compile(r"\b(all(?:\s+privileges)?|update)\b\s*(\(([^)]*)\))?", re.I)
+_USER_METADATA = re.compile(r"user_metadata|raw_user_meta_data", re.I)
+
+
+def _columns(after_name: str) -> list[str]:
+    """Column names of a CREATE TABLE, from the text after the table name."""
+    start = after_name.find("(")
+    if start == -1:
+        return []
+    body, _ = balanced(after_name, start)
+    names = []
+    for item in _split_top(body):
+        item = item.strip()
+        if item and not _CONSTRAINT_START.match(item):
+            found = _ID_PART.match(item)
+            if found:
+                names.append(found.group(1) or found.group(2))
+    return names
+
+
+def _update_privilege(rel: Relation, privs: str, grant: bool) -> None:
+    """Follow which columns `authenticated` may UPDATE (column grants are how a profile's role gets protected)."""
+    for m in _UPDATE_PRIV.finditer(privs):
+        cols = {ident(c) for c in m.group(3).split(",")} if m.group(3) else None
+        if grant:
+            if cols is None:
+                rel.update_columns = None
+            elif rel.update_columns is not None:
+                rel.update_columns |= cols
+        elif cols is None:
+            rel.update_columns = set()
+        else:
+            rel.update_columns = (set(rel.columns) if rel.update_columns is None else rel.update_columns) - cols
 
 
 def _invoker_on(options: str) -> bool:
@@ -690,7 +740,7 @@ def _target(key: tuple[str, str]) -> str:
 _WHAT = {"select": "lee", "insert": "crea filas", "update": "cambia", "delete": "borra", "all": "lee, cambia y borra"}
 
 
-def _policy_issue(policy: Policy) -> Issue | None:
+def _policy_issue(policy: Policy, signup_open: bool | None = None) -> Issue | None:
     if policy.restrictive:  # AND-ed with the others: a `true` here adds nothing
         return None
     roles = policy.roles or frozenset({"public"})
@@ -703,8 +753,13 @@ def _policy_issue(policy: Policy) -> Issue | None:
     labels = [label for label in (using, check) if label]
     anyone = bool(roles & {"anon", "public"}) and any(label != "cualquier sesión" for label in labels)
     write = policy.command != "select"
-    rank = (1 if anyone else 2) if write else (3 if anyone else 4)
-    who = "cualquiera (sin cuenta)" if anyone else "cualquier usuario con sesión"
+    # Any session plus open sign-up is anyone: whoever wants a session creates an account.
+    open_signup = not anyone and signup_open is True
+    rank = (1 if anyone or open_signup else 2) if write else (3 if anyone or open_signup else 4)
+    who = ("cualquiera (sin cuenta)" if anyone else
+           "cualquiera: basta con crear una cuenta (enable_signup activo)" if open_signup else
+           "cualquier usuario con sesión" + (" (si el registro está abierto, equivale a cualquiera)"
+                                             if signup_open is None else ""))
     shown_roles = ", ".join(sorted(policy.roles)) if policy.roles else "todos (sin TO)"
     exprs = ", ".join(f"{name} {label}" for name, label in (("USING", using), ("WITH CHECK", check)) if label)
     text = (f"{_qualified(policy.table)} · política \"{_show(policy.name)}\" · {policy.command.upper()} para "
@@ -713,7 +768,54 @@ def _policy_issue(policy: Policy) -> Issue | None:
     return Issue("SB2", policy.file, policy.line, text, rank, _target(policy.table))
 
 
-def sql_issues(model: SqlModel, exposed: set[str]) -> list[Issue]:
+_PRIVILEGED_COLUMN = re.compile(
+    r"^(?:role|roles|user_role|app_role|org_role|team_role|is_admin|admin|is_staff|staff|is_superuser|superuser|"
+    r"is_moderator|moderator|permissions?|access_level|plan|tier|subscription(?:_\w+)?|is_premium|premium|"
+    r"credits?|balance|points|quota|is_verified|verified|email_verified|is_approved|approved|is_banned|banned)$",
+    re.I)
+_OWNER_CHECK = re.compile(r"auth\s*\.\s*uid\s*\(", re.I)
+_CALLS = re.compile(rf"({_QN})\s*\(")
+
+
+def _metadata_issue(policy: Policy, model: SqlModel) -> Issue | None:
+    """A policy that trusts user_metadata, directly or through a function: the user edits it (auth.updateUser)."""
+    if policy.restrictive:
+        return None
+    exprs = " ".join(e for e in (policy.using, policy.check) if e)
+    if _USER_METADATA.search(exprs):
+        how = "lee user_metadata"
+    else:
+        called = [qname(c) for c in _CALLS.findall(exprs)]
+        names = [k for k in model.functions if model.functions[k].metadata
+                 and any(k == c or (c[0] == "public" and k[1] == c[1]) for c in called)]
+        if not names:
+            return None
+        how = f"llama a {_qualified(names[0])}(), que lee user_metadata"
+    write = policy.command != "select"
+    text = (f"{_qualified(policy.table)} · política \"{_show(policy.name)}\" · {policy.command.upper()} · {how}: "
+            "cada usuario puede cambiar su user_metadata (supabase.auth.updateUser) y darse ese permiso; usa "
+            "app_metadata")
+    return Issue("SB10", policy.file, policy.line, text, 1 if write else 2, _target(policy.table))
+
+
+def _self_update_issue(policy: Policy, rel: Relation | None) -> Issue | None:
+    """An UPDATE policy on the user's own row of a table with privilege columns the user may change."""
+    if rel is None or policy.restrictive or policy.command not in ("update", "all"):
+        return None
+    roles = policy.roles or frozenset({"public"})
+    if not roles & {"authenticated", "public"} or not policy.using or not _OWNER_CHECK.search(policy.using):
+        return None
+    updatable = rel.columns if rel.update_columns is None else [c for c in rel.columns if c in rel.update_columns]
+    privileged = [c for c in updatable if _PRIVILEGED_COLUMN.match(c)]
+    if not privileged:
+        return None
+    text = (f"{_qualified(policy.table)} · política \"{_show(policy.name)}\" · {policy.command.upper()} de la propia "
+            f"fila · el usuario puede cambiar {', '.join(_show(c) for c in privileged[:6])} · confirma si un trigger "
+            "lo impide; si no, limita las columnas con GRANT UPDATE (columnas) o un trigger")
+    return Issue("SB11", policy.file, policy.line, text, 1, _target(policy.table))
+
+
+def sql_issues(model: SqlModel, exposed: set[str], signup_open: bool | None = None) -> list[Issue]:
     issues: list[Issue] = []
     for key, rel in model.relations.items():
         if key[0] not in exposed or API_ROLES <= rel.revoked:
@@ -733,9 +835,10 @@ def sql_issues(model: SqlModel, exposed: set[str]) -> list[Issue]:
                                 _target(key)))
     for policy in model.policies.values():
         if policy.table[0] in exposed or policy.table[0] == "storage":
-            issue = _policy_issue(policy)
-            if issue:
-                issues.append(issue)
+            for issue in (_policy_issue(policy, signup_open), _metadata_issue(policy, model),
+                          _self_update_issue(policy, model.relations.get(policy.table))):
+                if issue:
+                    issues.append(issue)
     for key, fn in model.functions.items():
         if fn.definer and not fn.search_path:
             issues.append(Issue("SB3", fn.file, fn.line, f"{_qualified(key)}(): SECURITY DEFINER sin SET search_path",
@@ -785,6 +888,7 @@ class ConfigFacts:
     issues: list[Issue] = field(default_factory=list)
     exposed: set[str] | None = None  # schemas the API exposes; None: the default, public
     auto_expose: bool = True  # api.auto_expose_new_tables (CLI 3): False means no API grants without a GRANT
+    signup_open: bool = True  # anyone can create an account (the CLI's default)
 
 
 def config_review(rel: str, text: str, edge_texts: dict[str, str]) -> ConfigFacts:
@@ -792,8 +896,13 @@ def config_review(rel: str, text: str, edge_texts: dict[str, str]) -> ConfigFact
     facts = ConfigFacts()
     base = rel.rsplit("/", 1)[0] + "/" if "/" in rel else ""
     name = rel.rsplit("/", 1)[-1]
+    signup = {"auth": True, "email": True, "sms": False, "external": False}
     for st in supabase_config.settings(text, name):
         section, key, value = st.section, st.key, st.value
+        if key == "enable_signup" and section in (("auth",), ("auth", "email"), ("auth", "sms")):
+            signup[section[-1]] = value is not False
+        elif len(section) == 3 and section[:2] == ("auth", "external") and key == "enabled" and value is True:
+            signup["external"] = True
         if section == ("api",) and key == "schemas" and isinstance(value, list):
             facts.exposed = {str(v) for v in value} - {"graphql_public"}  # it only holds Supabase's graphql()
         elif section == ("api",) and key == "auto_expose_new_tables" and value is False:
@@ -805,6 +914,7 @@ def config_review(rel: str, text: str, edge_texts: dict[str, str]) -> ConfigFact
         elif len(section) == 3 and section[:2] == ("storage", "buckets") and key == "public" and value is True:
             facts.issues.append(Issue("SB6", rel, st.line, f"bucket '{_show(section[2])}' público ({name})",
                                       target=f"storage.buckets.{section[2]}"))
+    facts.signup_open = signup["auth"] and (signup["email"] or signup["sms"] or signup["external"])
     return facts
 
 
@@ -1017,6 +1127,7 @@ def review(root: Path) -> dict:
     issues: list[Issue] = []
     exposed: set[str] = set()
     auto_expose = True
+    signup_open: bool | None = None  # unknown without a config.toml
     for rel in files.configs:
         text = read(rel)
         if text is not None:
@@ -1024,9 +1135,10 @@ def review(root: Path) -> dict:
             issues += facts.issues
             exposed |= facts.exposed if facts.exposed is not None else {"public"}
             auto_expose = auto_expose and facts.auto_expose
+            signup_open = bool(signup_open) or facts.signup_open
     exposed = exposed or {"public"}
     model = model_from(root, files.sql, auto_expose)
-    issues += sql_issues(model, exposed)
+    issues += sql_issues(model, exposed, signup_open)
     for rel, text in edge_texts.items():
         issues += edge_review(rel, text)
     for group, check in ((files.code, code_review), (files.env, env_review)):

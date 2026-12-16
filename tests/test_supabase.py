@@ -309,3 +309,59 @@ def test_brief_has_a_short_supabase_section_only_for_supabase_projects(tmp_path,
     monkeypatch.chdir(plain)
     assert cli.main(["brief"]) == 0
     assert "## Supabase" not in capsys.readouterr().out
+
+
+RLS_MISTAKES = """create table public.profiles (
+  id uuid primary key references auth.users,
+  display_name text,
+  "role" text default 'user',
+  credits int default 0,
+  constraint name_len check (char_length(display_name) < 80)
+);
+alter table public.profiles enable row level security;
+create policy "own profile" on public.profiles for update to authenticated using (auth.uid() = id);
+
+create table public.notes (id bigint primary key, user_id uuid, body text, is_admin boolean);
+alter table public.notes enable row level security;
+revoke update on public.notes from authenticated;
+grant update (body) on public.notes to authenticated;
+create policy "own notes" on public.notes for update to authenticated using (auth.uid() = user_id);
+
+create table public.reports (id bigint primary key, body text);
+alter table public.reports enable row level security;
+create policy "admins read" on public.reports for select to authenticated
+  using ((auth.jwt() -> 'user_metadata' ->> 'role') = 'admin');
+create function public.is_admin() returns boolean language sql security definer set search_path = ''
+  as $$ select coalesce((select raw_user_meta_data ->> 'role' from auth.users where id = auth.uid()), '') = 'admin' $$;
+create policy "admins delete" on public.reports for delete to authenticated using (public.is_admin());
+create policy "app admins" on public.reports for update to authenticated
+  using ((auth.jwt() -> 'app_metadata' ->> 'role') = 'admin');
+
+create table public.posts (id bigint primary key, body text);
+alter table public.posts enable row level security;
+create policy "members read" on public.posts for select to authenticated using (auth.uid() is not null);
+"""
+
+
+def test_rls_mistakes_users_can_exploit_themselves(tmp_path):
+    write(tmp_path, {"supabase/config.toml": 'project_id = "x"\n',
+                     "supabase/migrations/20240101000000_init.sql": RLS_MISTAKES})
+    data = review(tmp_path)
+    sb10, sb11 = by_id(data, "SB10"), by_id(data, "SB11")
+    assert has(sb10, "public.reports", '"admins read"', "lee user_metadata", "app_metadata")
+    assert has(sb10, '"admins delete"', "public.is_admin()", "user_metadata")
+    assert not has(sb10, '"app admins"')  # app_metadata only changes on the server
+    assert has(sb11, "public.profiles", '"own profile"', "role, credits") and not has(sb11, "display_name")
+    assert not has(sb11, "public.notes")  # authenticated may only UPDATE (body)
+    # Open sign-up (the CLI's default): "any session" is anyone who creates an account.
+    assert has(by_id(data, "SB2"), "public.posts", "basta con crear una cuenta")
+
+
+def test_closed_signup_keeps_any_session_as_users_only(tmp_path):
+    write(tmp_path, {"supabase/config.toml": 'project_id = "x"\n\n[auth]\nenable_signup = false\n',
+                     "supabase/migrations/20240101000000_init.sql": RLS_MISTAKES})
+    sb2 = by_id(review(tmp_path), "SB2")
+    assert has(sb2, "public.posts", "cualquier usuario con sesión") and not has(sb2, "basta con crear una cuenta")
+    write(tmp_path, {"supabase/config.toml": 'project_id = "x"\n\n[auth.email]\nenable_signup = false\n\n'
+                                             '[auth.external.github]\nenabled = true\n'})
+    assert has(by_id(review(tmp_path), "SB2"), "basta con crear una cuenta")  # GitHub sign-in still creates accounts

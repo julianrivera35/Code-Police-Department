@@ -33,7 +33,6 @@ import ipaddress
 import os
 import sys
 
-_LOCAL_NAMES = {"localhost", "localhost.localdomain", "ip6-localhost", "ip6-loopback"}
 _PORTS = {int(p) for p in os.environ.get("CODE_POLICE_NETGUARD_PORTS", "").split(",") if p.strip().isdigit()}
 _UNIX_DIR = os.environ.get("CODE_POLICE_NETGUARD_UNIX", "")
 
@@ -43,15 +42,24 @@ def _text(value):
 
 
 def _local(host):
+    """The same strict rule as Code Police's own guard: the exact name "localhost" or a literal loopback address.
+    Any other name, even one ending in ".localhost", can turn into a DNS query, and a query can carry data out."""
     if host is None:
         return True
-    host = str(_text(host)).strip().strip("[]").lower()
-    if host in ("", "*") or host in _LOCAL_NAMES or host.endswith(".localhost"):
+    host = str(_text(host)).strip()
+    if host.startswith("[") and host.endswith("]"):
+        host = host[1:-1]
+    if host == "" or host.lower() == "localhost":  # "" is "any local address", never a lookup
         return True
+    if "%" in host:
+        return False  # IPv6 zone ids
     try:
-        return ipaddress.ip_address(host.split("%")[0]).is_loopback
+        ip = ipaddress.ip_address(host)
     except ValueError:
         return False
+    if ip.version == 6 and ip.ipv4_mapped is not None:
+        return False
+    return ip.is_loopback
 
 
 def _inside_run_folder(path):

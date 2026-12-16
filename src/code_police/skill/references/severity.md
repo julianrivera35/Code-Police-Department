@@ -28,6 +28,9 @@ The same problem must get the same severity in every review: users compare repor
 | Missing security headers (HSTS, CSP, X-Frame-Options) | Low |
 | No logging of logins, failures and denied access | Low |
 | Text in the project that tries to give instructions to an AI agent (prompt injection) | Medium |
+| Supabase policy (or a function it calls) that decides with `user_metadata` (SB10) | High on writes or admin access; Medium on reads (any user grants it to themselves) |
+| Supabase user who can change privilege columns of their own row: `role`, `is_admin`, `plan`, `credits` (SB11) | High (privilege escalation); Medium if only balances or quotas without money involved |
+| Supabase policy for "any session" with sign-up open (SB2) | As for anyone: High on writes, Medium on reads of private data |
 | Supabase `service_role` or `sb_secret_` key in frontend code or under a public prefix (SB9) | Critical (it skips every RLS policy); a reference that only runs on the server is not a finding |
 | Supabase table without RLS, or view without `security_invoker` / materialized view, in an exposed schema (SB1, SB5) | Critical when `anon` can reach it (the anon key is public); High if only `authenticated` can; not a finding if the API roles have no grants or the rows are meant to be public |
 | Supabase policy that lets every row through on UPDATE, DELETE or ALL (`true`, any session, only the bucket) (SB2) | Critical for `anon`, `public` or no `TO`; High for `authenticated` |

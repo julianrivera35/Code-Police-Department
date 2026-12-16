@@ -289,8 +289,7 @@ def _cmd_supabase(args: argparse.Namespace) -> int:
         data = supabase.review(_project_arg(args.action))
         lines = supabase.text_lines(data)
     elif args.action == "start":
-        data = supabase_local.start(project_root(), allow_outbound=args.allow_outbound, seed=not args.no_seed,
-                                    allow_all_interfaces=args.allow_all_interfaces)
+        data = supabase_local.start(project_root(), seed=not args.no_seed)
         lines = _supabase_started(data)
     elif args.action == "stop":
         stopped = supabase_local.stop(project_root())
@@ -308,19 +307,21 @@ def _cmd_supabase(args: argparse.Namespace) -> int:
 
 
 def _supabase_started(data: dict) -> list[str]:
-    port = data["database"].rsplit(":", 1)[1]
+    capable = data["network_capable"]
     lines = [f"Supabase local listo (solo la base de datos), desde la copia aislada: {data['workdir']}",
-             f"Proyecto local {data['project_id']} · base {data['database']} · archivos SQL copiados a la copia: "
-             f"{data['sql_files_copied']} · seed: {'aplicado' if data['seed'] else 'no'}",
-             "Red: los contenedores usan la red de Docker, fuera del bloqueo de red de Code Police."]
-    if data["exposed"]:
-        lines.append(f"Aviso: Docker publica la base en todas las interfaces ({', '.join(data['exposed'])}), con el "
-                     "permiso del usuario: mientras corre, otros equipos de tu red podrían conectarse a ella "
-                     "(contraseña local por defecto, solo datos de prueba). Detenla al terminar.")
-    if data["outbound"]:
-        lines.append(f"Llamadas fuera de la base permitidas por el usuario: {'; '.join(data['outbound'][:5])}")
-    lines.append(f"Siguiente: `code-police supabase test`. Si la app de prueba debe conectarse a esta base, necesita "
-                 f"`--allow-port {port}` (con el sí del usuario). Al terminar: `code-police supabase stop`.")
+             f"Proyecto local {data['project_id']} · contenedor {data['container']} · migraciones: "
+             f"{data['migrations_applied']} · seed: {data['seed_files_applied'] if data['seed'] else 'no'}",
+             f"Red: la base corre en {data['network']}, una red de Docker sin salida: no llega a internet ni a "
+             "otros equipos, y nadie (ni este equipo ni tu red local) puede conectarse a ella. Las migraciones se "
+             "aplicaron ya sin red."]
+    if data["outbound_sql"]:
+        lines.append("SQL que intenta salir de la base (no pudo: no hay red): " + "; ".join(data["outbound_sql"][:5]))
+    if capable["extensions"] or capable["foreign_servers"] or capable["cron_jobs"]:
+        lines.append(f"Capaces de llamar fuera (sin red aquí; revísalas en el reporte): extensiones "
+                     f"{', '.join(capable['extensions']) or 'ninguna'} · servidores externos "
+                     f"{', '.join(capable['foreign_servers']) or 'ninguno'} · tareas programadas "
+                     f"{capable['cron_jobs']}")
+    lines.append("Siguiente: `code-police supabase test`. Al terminar: `code-police supabase stop`.")
     return lines
 
 
@@ -726,12 +727,6 @@ def build_parser() -> argparse.ArgumentParser:
                             help="test: solo las tablas y vistas con avisos de la revisión sin conexión "
                                  "(SB1, SB2, SB5).")
     p_supabase.add_argument("--no-seed", action="store_true", help="start: no aplicar el seed de la copia.")
-    p_supabase.add_argument("--allow-all-interfaces", action="store_true",
-                            help="start: aceptar que Docker publique la base para toda la red local (solo con "
-                                 "permiso del usuario).")
-    p_supabase.add_argument("--allow-outbound", action="store_true",
-                            help="start: arrancar aunque el SQL haga llamadas fuera de la base (HTTP, pg_cron, "
-                                 "dblink). Solo con el sí explícito del usuario.")
     p_supabase.set_defaults(func=_cmd_supabase)
 
     p_sandbox = sub.add_parser("sandbox",

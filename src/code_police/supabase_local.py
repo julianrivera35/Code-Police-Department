@@ -2,22 +2,26 @@
 
 ``code-police supabase start`` boots only Postgres (``supabase db start``) for the copy in the run folder, under
 its own ``project_id`` and free ports, so it can never reuse or collide with the user's own local Supabase. The
-CLI applies the copy's migrations and seed. ``test`` impersonates ``anon`` and a test user inside transactions
-that are always rolled back, and records, per check, who tried what on which table and how many rows it
-touched: never row contents. ``stop`` deletes the containers and their data volumes.
+database starts empty; once it is up, its container is moved to a Docker network with no way out (``internal``),
+and only then are the project's migrations and seed applied, from inside the container. ``test`` impersonates
+``anon`` and a test user inside transactions that are always rolled back, and records, per check, who tried what
+on which table and how many rows it touched: never row contents. ``stop`` deletes the containers, their data
+volumes and the network.
 
 Guard rails:
 
 - **Only the copy, only this machine.** The CLI runs from an allow-list (``db start``, ``stop``) with
   ``--workdir`` set to the copy; never ``link``, ``push``, ``deploy``, ``--remote``, ``--linked``,
   ``--project-ref`` or ``--db-url``. Docker must be this machine's (a local socket or a loopback address). The
-  tests connect to 127.0.0.1, on the port of the container Code Police started, checked before every run.
+  tests run psql inside the container Code Police started, checked before every run to still be on its network.
 - **Clean environment.** The CLI gets a private ``HOME`` and ``SUPABASE_HOME`` (no access token, no keyring),
   no ``SUPABASE_*`` variable from the shell, and telemetry and the update check off.
-- **Nothing leaves the machine from the database.** The containers use Docker's own network, outside Code
-  Police's network block, so SQL that makes HTTP calls (``pg_net``, ``http``), schedules jobs (``pg_cron``) or
-  connects to other databases (``dblink``, foreign servers) is refused unless the user says yes. With the
-  ``http`` extension installed only reads are tested: its calls happen even when the transaction is undone.
+- **Nothing leaves the machine from the database.** Project SQL never runs while the container has a network:
+  the migrations and the seed are applied after it is moved to an ``internal`` Docker network, which has no route
+  out (no internet, no DNS) and no published port (not reachable from this machine or the local network either).
+  Whatever the SQL does (``pg_net``, ``http``, ``dblink``, foreign servers, ``pg_cron``, dynamic SQL), it cannot
+  reach anything. Extensions, foreign servers and scheduled jobs that could call out are listed after the start.
+  With the ``http`` extension installed only reads are tested, as before.
 - **Own state.** The state file in the run folder records the project id; ``stop`` stops only that id, and only
   if it is the one Code Police derives for this project.
 """
@@ -49,14 +53,17 @@ from code_police.paths import (
     read_regular,
     run_dir,
 )
-from code_police.redact import hide_secret_line, safe_line
+from code_police.redact import hide_secret_line, one_line, safe_line
 from code_police.sandbox import make_sandbox, sandbox_path
 
 STATE_FILE = "supabase-local.json"
 HOME_DIR = "supabase-home"
 EVIDENCE_DIR = "evidence"
 PROJECT_PREFIX = "code-police-"
-DB_HOST = "127.0.0.1"
+NETWORK_PREFIX = "code-police-sin-salida-"  # the internal network the database is moved to
+PENDING_DIR = "supabase-pendiente"  # the project's migrations and seed, kept from the CLI until the network is gone
+_MIGRATION_NAME = re.compile(r"^\d+_.*\.sql$")  # what the CLI applies: <timestamp>_<name>.sql, in order
+_NETWORK_CAPABLE = ("pg_net", "http", "dblink", "postgres_fdw", "pg_cron", "wrappers", "supabase_wrappers")
 DB_USER = "postgres"
 DB_PASSWORD = "postgres"  # the fixed password of the CLI's local database, never a real one
 START_TIMEOUT = 1800  # the first start downloads several GB of images
@@ -95,8 +102,7 @@ class LocalState:
     ports: dict[str, int] = field(default_factory=dict)
     started_at: str = ""
     container: str = ""
-    exposed: list[str] = field(default_factory=list)  # port bindings reachable from other machines
-    outbound_allowed: bool = False
+    network: str = ""  # the internal network (no way out) the database runs on
 
     def save(self, base: Path) -> None:
         atomic_write(base / STATE_FILE, json.dumps(asdict(self), indent=2) + "\n")
@@ -239,21 +245,6 @@ def _volumes(docker: str, env: dict[str, str], project_id: str) -> list[str]:
     return [line.strip() for line in proc.stdout.splitlines() if line.strip()]
 
 
-def exposed_bindings(ports: str) -> list[str]:
-    """Published ports that other machines can reach (Docker binds every interface unless told otherwise)."""
-    exposed = []
-    for binding in ports.split(","):
-        binding = binding.strip()
-        if "->" not in binding:
-            continue
-        host = binding.split("->", 1)[0].rsplit(":", 1)[0].strip("[]")
-        try:
-            check_address(host)
-        except LocalOnlyError:
-            exposed.append(binding)
-    return exposed
-
-
 # ---------------------------------------------------------------- the copy
 
 def supabase_root(folder: Path) -> Path | None:
@@ -350,8 +341,125 @@ def exposed_schemas(workdir: Path) -> list[str]:
 
 # ---------------------------------------------------------------- start and stop
 
-def start(project: Path, *, allow_outbound: bool = False, seed: bool = True,
-          allow_all_interfaces: bool = False) -> dict:
+def set_aside(supabase_dir: Path, base: Path) -> dict[str, list[Path]]:
+    """Move the copy's migrations and seed out of the CLI's sight: it must start an empty database. Returns them
+    in the order the CLI would apply them (migrations by file name, then the seed files of ``[db.seed]``)."""
+    pending = base / PENDING_DIR
+    if pending.exists():
+        shutil.rmtree(pending)
+    ensure_private_dir(pending / "migrations")
+    ensure_private_dir(pending / "seed")
+    migrations = []
+    folder = supabase_dir / "migrations"
+    for path in sorted(folder.iterdir()) if folder.is_dir() and not is_link(folder) else []:
+        if path.is_file() and not is_link(path) and _MIGRATION_NAME.match(path.name):
+            target = pending / "migrations" / path.name
+            path.rename(target)
+            migrations.append(target)
+    seeds = []
+    for number, path in enumerate(_seed_files(supabase_dir), 1):
+        target = pending / "seed" / f"{number:03d}-{path.name}"
+        path.rename(target)
+        seeds.append(target)
+    return {"migrations": migrations, "seed": seeds}
+
+
+def _seed_files(supabase_dir: Path) -> list[Path]:
+    """The seed files ``[db.seed] sql_paths`` names (default ``./seed.sql``), relative to ``supabase/``."""
+    path = supabase_config.find(supabase_dir)
+    text = (read_regular(path, 2_000_000) or b"").decode("utf-8", "replace") if path else ""
+    patterns = ["./seed.sql"]
+    for st in supabase_config.settings(text, path.name if path else "config.toml"):
+        if st.section == ("db", "seed") and st.key == "sql_paths" and isinstance(st.value, list):
+            patterns = [str(v) for v in st.value]
+    found: list[Path] = []
+    base = supabase_dir.resolve()
+    for pattern in patterns:
+        for match in sorted(supabase_dir.glob(pattern.removeprefix("./"))):
+            if (match.is_file() and not is_link(match) and match.resolve().is_relative_to(base)
+                    and match not in found):
+                found.append(match)
+    return found
+
+
+def _container_networks(docker: str, env: dict[str, str], container: str) -> list[str]:
+    proc = _docker(docker, ["inspect", "--format", "{{json .NetworkSettings.Networks}}", container], env)
+    try:
+        return sorted(json.loads(proc.stdout or "{}") or {})
+    except ValueError:
+        return []
+
+
+def isolate(docker: str, env: dict[str, str], container: str, network: str, project_id: str) -> None:
+    """Move the database container to an ``internal`` network of its own: no route out, no published port."""
+    created = _docker(docker, ["network", "create", "--internal", "--label", f"code-police.project={project_id}",
+                               network], env)
+    if created.returncode != 0 and "already exists" not in (created.stderr or ""):
+        raise SupabaseLocalError(f"Docker no creó la red sin salida: {safe_line(created.stderr, 200)}")
+    internal = _docker(docker, ["network", "inspect", "--format", "{{.Internal}}", network], env)
+    if internal.stdout.strip() != "true":
+        raise SupabaseLocalError(f"La red {network} existe y tiene salida a internet: no se usa.")
+    for name in _container_networks(docker, env, container):
+        if name != network:
+            _docker(docker, ["network", "disconnect", "--force", name, container], env)
+    if network not in _container_networks(docker, env, container):
+        _docker(docker, ["network", "connect", network, container], env)
+    if _container_networks(docker, env, container) != [network]:
+        raise SupabaseLocalError("No se pudo dejar la base sin salida a internet: se detuvo.")
+
+
+def _psql_in(docker: str, container: str, *options: str) -> list[str]:
+    """psql inside the database container (its own socket): the port is not reachable once it is isolated."""
+    return [docker, "exec", "-i", "-e", f"PGPASSWORD={DB_PASSWORD}", container, "psql", "-X", "-q", "-U", DB_USER,
+            "-d", "postgres", *options, "-f", "-"]
+
+
+def apply_pending(docker: str, env: dict[str, str], container: str, pending: dict[str, list[Path]],
+                  seed: bool) -> list[str]:
+    """The project's migrations, then its seed, inside the isolated database. Stops at the first error."""
+    applied = []
+    for path in pending["migrations"] + (pending["seed"] if seed else []):
+        sql = (read_regular(path, MAX_SQL_COPY) or b"").decode("utf-8", "replace")
+        try:
+            proc = subprocess.run(_psql_in(docker, container, "-v", "ON_ERROR_STOP=1"), input=sql, env=env,
+                                  capture_output=True, text=True, encoding="utf-8", errors="replace",
+                                  timeout=SQL_TIMEOUT, check=False)
+        except subprocess.TimeoutExpired:
+            raise SupabaseLocalError(f"{path.name} tardó más de {SQL_TIMEOUT} s.") from None
+        if proc.returncode != 0:
+            detail = " ".join(hide_secret_line(safe_line(x, 200)) for x in proc.stderr.splitlines()[-3:])
+            raise SupabaseLocalError(f"{path.name} falló en la base local: {detail}")
+        applied.append(path.name)
+    return applied
+
+
+_NETWORK_CAPABLE_SQL = """
+select 'CP|ext|' || extname from pg_extension where extname in ({names});
+select 'CP|server|' || s.srvname || '|' || w.fdwname
+  from pg_foreign_server s join pg_foreign_data_wrapper w on w.oid = s.srvfdw;
+select 'CP|cron|' || (xpath('/row/c/text()', query_to_xml('select count(*) as c from cron.job', false, true, '')))[1]
+ where to_regclass('cron.job') is not null;
+"""
+
+
+def network_capable(docker: str, env: dict[str, str], container: str) -> dict:
+    """What in the database could call other machines (it cannot now: the network has no way out)."""
+    names = ", ".join(quote_literal(n) for n in _NETWORK_CAPABLE)
+    lines = run_sql(_psql_in(docker, container, "-At", "-v", "ON_ERROR_STOP=0"), env,
+                    _NETWORK_CAPABLE_SQL.format(names=names))
+    found: dict = {"extensions": [], "foreign_servers": [], "cron_jobs": 0}
+    for line in lines:
+        kind, _, rest = line[3:].partition("|")
+        if kind == "ext":
+            found["extensions"].append(rest)
+        elif kind == "server":
+            found["foreign_servers"].append(one_line(rest, 120))
+        elif kind == "cron" and rest.isdigit():
+            found["cron_jobs"] = int(rest)
+    return found
+
+
+def start(project: Path, *, seed: bool = True) -> dict:
     project = project.resolve()
     base = run_dir(project)
     if LocalState.load(base) is not None:
@@ -372,17 +480,12 @@ def start(project: Path, *, allow_outbound: bool = False, seed: bool = True,
                                  "con contraseñas o claves). Revisa `code-police sandbox`.")
     forget_links(workdir)
     copied = copy_sql(source / "supabase", workdir / "supabase")
-    outbound = outbound_sql(workdir / "supabase")
-    if outbound and not allow_outbound:
-        raise SupabaseLocalError(
-            "Las migraciones o el seed hacen llamadas fuera de la base (HTTP, tareas programadas u otras bases): "
-            + "; ".join(safe_line(o, 120) for o in outbound[:5])
-            + ". Los contenedores usan la red de Docker, fuera del bloqueo de Code Police: arranca solo con el sí "
-              "explícito del usuario (--allow-outbound), o quita esas líneas de la copia.")
+    outbound = outbound_sql(workdir / "supabase")  # reported; the network is what stops it
     project_id = project_id_for(project)
-    ports = rewrite_config(workdir / "supabase", project_id, seed)
+    pending = set_aside(workdir / "supabase", base)
+    ports = rewrite_config(workdir / "supabase", project_id, seed=False)  # the CLI starts it empty
     state = LocalState(project_id, str(workdir), ports["db.port"], ports, time.strftime("%Y-%m-%d %H:%M:%S"),
-                       outbound_allowed=bool(outbound))
+                       network=NETWORK_PREFIX + project_id)
     state.save(base)  # before starting: an interrupted start is still stopped by `stop`
     try:
         proc = _run_cli(cli, ["db", "start", "--workdir", str(workdir)], workdir=workdir, project_id=project_id,
@@ -390,30 +493,29 @@ def start(project: Path, *, allow_outbound: bool = False, seed: bool = True,
         if proc.returncode != 0:
             raise SupabaseLocalError(f"`supabase db start` falló (código {proc.returncode}):\n{_tail(proc)}")
         running = containers(docker, env, project_id)
-        db = next(((name, ports_text) for name, ports_text in running if name.startswith("supabase_db_")), None)
-        if db is None or f":{state.db_port}->" not in db[1]:
+        db = next((name for name, ports_text in running if name == f"supabase_db_{project_id}"
+                   and f":{state.db_port}->" in ports_text), None)
+        if db is None:
             raise SupabaseLocalError("La CLI terminó, pero no se ve el contenedor de la base en el puerto esperado.")
-        if exposed_bindings(db[1]) and not allow_all_interfaces:
-            # Same rule as an app on every interface: other machines on the network could reach the test database.
-            raise SupabaseLocalError(
-                "Docker publicó la base en todas las interfaces (" + ", ".join(exposed_bindings(db[1])) + "): "
-                "otros equipos de tu red podrían conectarse a ella con la contraseña local por defecto. Se detuvo. "
-                "Para que Docker publique solo en este equipo, en Docker Desktop → Settings → Docker Engine agrega "
-                '"ip": "127.0.0.1" y reinícialo; o, si el usuario lo acepta, usa --allow-all-interfaces.')
+        state.container = db
+        state.save(base)
+        isolate(docker, env, db, state.network, project_id)
+        applied = apply_pending(docker, env, db, pending, seed)
+        capable = network_capable(docker, env, db)
     except BaseException:
         try:
             stop(project)
         except SupabaseLocalError:
             pass
         raise
-    state.container, state.exposed = db[0], exposed_bindings(db[1])
-    state.save(base)
-    return {"project_id": project_id, "workdir": str(workdir), "database": f"{DB_HOST}:{state.db_port}",
-            "sql_files_copied": copied, "seed": seed, "exposed": state.exposed, "outbound": outbound}
+    return {"project_id": project_id, "workdir": str(workdir), "container": db, "network": state.network,
+            "sql_files_copied": copied, "migrations_applied": len(pending["migrations"]),
+            "seed_files_applied": len(applied) - len(pending["migrations"]), "seed": seed,
+            "outbound_sql": outbound, "network_capable": capable}
 
 
 def stop(project: Path) -> bool:
-    """Stop and delete Code Police's local Supabase for this project (containers and data). False if none ran."""
+    """Stop and delete Code Police's local Supabase for this project (containers, data, its network)."""
     project = project.resolve()
     base = run_dir(project)
     state = LocalState.load(base)
@@ -429,12 +531,24 @@ def stop(project: Path) -> bool:
     empty = ensure_private_dir(base / HOME_DIR / "vacia")  # stop needs no config: never the (maybe newer) copy
     proc = _run_cli(cli, ["stop", "--project-id", expected, "--no-backup", "--workdir", str(empty)], workdir=empty,
                     project_id=expected, env=env, timeout=STOP_TIMEOUT)
-    left = [name for name, _ in containers(docker, env, expected, every=True)] + _volumes(docker, env, expected)
+    network = NETWORK_PREFIX + expected  # only Code Police's own network, by its exact name
+    if network in _networks(docker, env, expected):
+        _docker(docker, ["network", "rm", network], env)
+    left = ([name for name, _ in containers(docker, env, expected, every=True)] + _volumes(docker, env, expected)
+            + _networks(docker, env, expected))
     if proc.returncode != 0 or left:
         raise SupabaseLocalError(f"No se pudo detener del todo el Supabase local ({', '.join(left) or 'sin detalle'})"
                                  f":\n{_tail(proc)}")
     (base / STATE_FILE).unlink(missing_ok=True)
+    shutil.rmtree(base / PENDING_DIR, ignore_errors=True)
     return True
+
+
+def _networks(docker: str, env: dict[str, str], project_id: str) -> list[str]:
+    """This project's Docker networks: the CLI's and Code Police's internal one."""
+    proc = _docker(docker, ["network", "ls", "--format", "{{.Name}}"], env)
+    names = {f"supabase_network_{project_id}", NETWORK_PREFIX + project_id}
+    return [line.strip() for line in proc.stdout.splitlines() if line.strip() in names]
 
 
 # ---------------------------------------------------------------- SQL
@@ -612,21 +726,12 @@ def exposures(checks: list[dict]) -> list[str]:
 # ---------------------------------------------------------------- the tests
 
 def _psql(project: Path, state: LocalState, docker: str, env: dict[str, str]) -> tuple[list[str], dict[str, str]]:
-    """psql connected to Code Police's own container: the host's psql on 127.0.0.1, or the one inside it."""
-    running = containers(docker, env, state.project_id)
-    ours = [name for name, ports in running if name.startswith("supabase_db_") and f":{state.db_port}->" in ports]
-    if not ours:
-        raise SupabaseLocalError("El Supabase local de Code Police no está corriendo (o su puerto cambió): "
-                                 "`code-police supabase stop` y luego `start`.")
-    options = ["-X", "-q", "-At", "-v", "ON_ERROR_STOP=0", "-h", check_address(DB_HOST), "-U", DB_USER, "-d",
-               "postgres"]
-    psql = find_tool("psql", project)
-    if psql:
-        psql_env = {k: env[k] for k in ("PATH", "LANG", "SYSTEMROOT") if k in env}
-        psql_env.update(PGPASSWORD=DB_PASSWORD, PGCONNECT_TIMEOUT="10", PGAPPNAME="code-police")
-        return [psql, *options, "-p", str(state.db_port), "-f", "-"], psql_env
-    return [docker, "exec", "-i", "-e", f"PGPASSWORD={DB_PASSWORD}", ours[0], "psql", *options, "-p", "5432", "-f",
-            "-"], env
+    """psql inside Code Police's own database container, checked to still be on its network with no way out."""
+    names = [name for name, _ in containers(docker, env, state.project_id)]
+    if state.container not in names or _container_networks(docker, env, state.container) != [state.network]:
+        raise SupabaseLocalError("El Supabase local de Code Police no está corriendo, o ya no está en su red sin "
+                                 "salida: `code-police supabase stop` y luego `start`.")
+    return _psql_in(docker, state.container, "-At", "-v", "ON_ERROR_STOP=0"), env
 
 
 def run_sql(command: list[str], env: dict[str, str], sql: str) -> list[str]:
@@ -694,7 +799,7 @@ def run_tests(project: Path, *, tables: list[str] | None = None, from_static: bo
     data = {
         "note": ("Pruebas contra el Supabase local de Code Police (copia aislada, datos de prueba). Cada una corre "
                  "en una transacción que se deshace; solo se cuentan filas, nunca se muestran."),
-        "database": f"{DB_HOST}:{state.db_port}",
+        "database": f"{state.container} (red {state.network}, sin salida)",
         "identities": {"anon": "rol anon, sin sesión",
                        "user_a": "rol authenticated, usuario de prueba A (no es dueño de ninguna fila); B es el "
                                  "'otro' usuario"},

@@ -354,6 +354,29 @@ def test_system_block_stops_native_code_and_child_programs(project):
     assert out["exit_code"] == 7  # "failed to connect" (a timeout, 28, would mean it got through)
 
 
+NAME_PROBE = textwrap.dedent("""
+    import socket
+    for name in ("datos-secretos.localhost", "*", "localhost.localdomain", "localhost"):
+        try:
+            socket.getaddrinfo(name, 80)
+            print("resuelto", name)
+        except PermissionError:
+            print("bloqueado", name)
+        except OSError:
+            print("resuelto", name)  # got past the guard (the name just does not exist)
+""")
+
+
+def test_only_the_exact_name_localhost_is_looked_up(project):
+    """Like Code Police's own guard: any other name, even *.localhost, could become a DNS query carrying data."""
+    cp(project, "sandbox")
+    out = json.loads(cp(project, "prepare", "--", sys.executable, "-c", NAME_PROBE).stdout)
+    tail = out["output_tail"]
+    assert "resuelto localhost" in tail, out
+    for name in ("datos-secretos.localhost", "*", "localhost.localdomain"):
+        assert f"bloqueado {name}" in tail, out
+
+
 LOCAL_PORT_PROBE = textwrap.dedent("""
     import socket, sys
     try:
